@@ -2191,6 +2191,7 @@ impl HwExecManager {
                 entries,
                 &[],
                 false,
+                0,
                 fence_id,
                 engine_ordinal,
                 fast_spin_us,
@@ -2207,6 +2208,7 @@ impl HwExecManager {
         entries: &[u64],
         explicit_secondary: &[u64],
         needs_compute_setup: bool,
+        pci_device_id: u16,
         fence_id: u32,
         engine_ordinal: u32,
         fast_spin_us: u64,
@@ -2332,7 +2334,8 @@ impl HwExecManager {
                     ptr::write_volatile(pb.add(0), 0x2003_20b9);
                     ptr::write_volatile(pb.add(1), 0);
                     ptr::write_volatile(pb.add(2), 0x0040_0000);
-                    ptr::write_volatile(pb.add(3), 170);
+                    // RTX 5070 GB205 has 48 SMs; preserve existing behavior for other IDs.
+                    ptr::write_volatile(pb.add(3), if pci_device_id == 0x2f04 { 48 } else { 170 });
                     ptr::write_volatile(pb.add(4), 0x2003_01e6);
                     ptr::write_volatile(pb.add(5), 0);
                     ptr::write_volatile(pb.add(6), 0x1000_0000);
@@ -2814,6 +2817,7 @@ impl HwExecManager {
         &mut self,
         bar0: &mut MappedBar0,
         ch_idx: usize,
+        pci_device_id: u16,
         gp_va: u64,
         gp_count: u32,
         sub_gp_va: u64,
@@ -2880,6 +2884,7 @@ impl HwExecManager {
                 &primary[..n],
                 &secondary[..sub_n],
                 needs_compute_setup,
+                pci_device_id,
                 fence_id,
                 engine_ordinal,
                 0,

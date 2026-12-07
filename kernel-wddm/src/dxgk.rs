@@ -3960,6 +3960,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                                             hw.submit_d3d_async(
                                                 &mut ctx.bar0_map,
                                                 ch_idx,
+                                                ctx.adapter.pci_device_id,
                                                 gp_va,
                                                 gp_count,
                                                 sub_gp_va,
