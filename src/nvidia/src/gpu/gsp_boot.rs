@@ -43,6 +43,32 @@ pub const RISCV_CPUCTL_ACTIVE: u32 = 1 << 7;
 pub const NV_PFB_PRI_MMU_WPR2_ADDR_LO: u32 = 0x001f_a824;
 pub const NV_PFB_PRI_MMU_WPR2_ADDR_HI: u32 = 0x001f_a828;
 
+/// Whether firmware may still access the host allocations published in the CoT request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GspDmaOwner {
+    Host = 0,
+    FspHandoff,
+    Gsp,
+}
+
+impl GspDmaOwner {
+    pub const fn can_release(self) -> bool {
+        matches!(self, Self::Host)
+    }
+
+    pub const fn after_cpu_halt(self, cpu_control: u32) -> Self {
+        if matches!(self, Self::Gsp)
+            && cpu_control != u32::MAX
+            && cpu_control & RISCV_CPUCTL_HALTED != 0
+        {
+            Self::Host
+        } else {
+            self
+        }
+    }
+}
+
 /// `kgspIsWpr2Up_GH100` (`621.01` `0x140955850`): returns `true` when WPR2 is already locked
 /// (`NV_PFB_PRI_MMU_WPR2_ADDR_HI >= 0x10`, ignoring PCIe bus-drop `u32::MAX`).
 pub fn is_wpr2_up(io: &impl crate::gpu::MmioAccess) -> bool {
@@ -570,6 +596,24 @@ impl LibosMemoryRegionInitArgument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gsp_dma_ownership_requires_a_readable_halt_before_reclaiming() {
+        assert!(GspDmaOwner::Host.can_release());
+        let handoff = GspDmaOwner::FspHandoff;
+        assert!(!handoff.can_release());
+        assert_eq!(handoff.after_cpu_halt(RISCV_CPUCTL_HALTED), handoff);
+
+        let running = GspDmaOwner::Gsp;
+        assert!(!running.can_release());
+        for cpu_control in [0, RISCV_CPUCTL_ACTIVE, u32::MAX] {
+            assert_eq!(running.after_cpu_halt(cpu_control), running);
+        }
+        assert_eq!(
+            running.after_cpu_halt(RISCV_CPUCTL_ACTIVE | RISCV_CPUCTL_HALTED),
+            GspDmaOwner::Host,
+        );
+    }
 
     #[test]
     fn selects_expected_driver_store_firmware_and_gb202_wpr_meta() {
