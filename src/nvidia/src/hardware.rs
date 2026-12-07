@@ -639,6 +639,7 @@ mod tests {
             (0x2330, ArchFamily::Hopper, Route::GspOnly),
             (0x2901, ArchFamily::Blackwell1, Route::GspOnly),
             (0x2b85, ArchFamily::Blackwell2, Route::GspOnly),
+            (0x2f04, ArchFamily::Blackwell2, Route::GspOnly), // GeForce RTX 5070
             (0x3000, ArchFamily::Rubin, Route::GspOnly),
             (0x1db8, ArchFamily::Volta, Route::PreGsp), // CMP 100-210 unlocked
             (0x20b9, ArchFamily::Ampere, Route::BothGsp), // CMP 170HX unlocked
