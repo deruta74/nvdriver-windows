@@ -33,10 +33,10 @@ use nv_win_core::gpu::gsp_image::GspElfImage;
 use nv_win_core::gpu::gsp_live::{ConfidentialComputeState, LibosLogCursor, NV_PFB_PRI_MMU_CC_CTL};
 use nv_win_core::gpu::gsp_rpc::{
     event, func, gmcapi_cmd, pack_gmcapi_620, pack_message_620, pack_rpc_chunk_620, unpack_raw_620,
-    BootPhase, GmcApiHeader, GspStaticConfigInfo, GspSystemInfo, RpcHeader, GMCAPI_HEADER_BYTES,
-    MCTP_MAGIC_SEEN, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC,
-    NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
-    RPC_HEADER_BYTES,
+    BootPhase, GmcApiHeader, GspStaticConfigInfo, GspSystemInfo, R620GspDriver, RpcHeader,
+    GMCAPI_HEADER_BYTES, MCTP_MAGIC_SEEN, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES,
+    NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
+    NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0, RPC_HEADER_BYTES,
 };
 use nv_win_core::gpu::gsp_sequencer::{self, SequencerHost, REG_SAVE_AREA_LEN};
 use nv_win_core::gpu::{MmioAccess, PciConfigIdentity, ProbedIdentity};
@@ -1064,7 +1064,14 @@ impl GspRuntimeSession {
         };
 
         // 9. Pre-queue R620 `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`) into `shm` `cmdq`.
-        self.queue_boot_sysinfo_and_registry(pci_config, bar0_info, bar1_info, bar2_info, pci_bus)?;
+        self.queue_boot_sysinfo_and_registry(
+            pci_config,
+            bar0_info,
+            bar1_info,
+            bar2_info,
+            pci_bus,
+            R620GspDriver::for_windows_firmware(img.fw_version),
+        )?;
 
         // 10-14. Execute FSP CoT -> GSP release -> BCR done -> GSP_INIT_DONE -> STATIC_INFO -> POST_OBJGPU.
         let res = self.execute_fsp_and_gsp_handshake(bar0, &fmc, fmc_addr, fmc_args_addr);
@@ -1337,6 +1344,7 @@ impl GspRuntimeSession {
         bar1_info: PciResourceBar,
         bar2_info: PciResourceBar,
         pci_bus: u32,
+        driver: R620GspDriver,
     ) -> Result<(), NvStatus> {
         klog::record(
             b"GspPcfg",
@@ -1370,7 +1378,7 @@ impl GspRuntimeSession {
         // (`0x26`) `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`, `max_response_size = 0xc000`) carrying
         // the 64-bit TLV stream built at `0x1401adba0`.
         let tlv_len = sys_info
-            .encode_r620_gsp_init_tlv(&mut self.wire_buf)
+            .encode_r620_gsp_init_tlv_with_driver(&mut self.wire_buf, driver)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         self.push_wire_gmcapi(None, gmcapi_cmd::GSP_INIT, tlv_len, 0xc000)?;
         self.phase = BootPhase::RegistrySent;
