@@ -9,7 +9,9 @@ use crate::gpu::gsp_rpc::{func as gsp_func, GspAbiVersion, MSG_PAGE_BYTES, RPC_H
 use crate::gpu::gsp_transport::{
     recv_rpc_reassembled_620, send_rpc_fragmented_620, GspBootHost, RingIndices, PRIMARY_QUEUE_ID,
 };
-use crate::gpu::ProbedIdentity;
+use crate::gpu::{PciConfigIdentity, ProbedIdentity};
+use crate::hardware;
+use core::num::NonZeroU64;
 use nv_win_abi::wddm::{
     esc_id, CommonProcessAdapterInfo, EscapeCategory, EscapeHeader, KmdAdapterInfo, KmdCudaP2pCaps,
     KmdCudaSyncObj, KmdNvmlTelemetry, KmdNvmlUtilization, KmdVramMemoryInfo, NativeEscapeOp,
@@ -92,7 +94,8 @@ impl RmObjectEntry {
 pub struct RmServer {
     next_client_handle: u32,
     next_gpu_va: u64,
-    vram_total: u64,
+    adapter_pci: Option<PciConfigIdentity>,
+    live_vram_total: Option<NonZeroU64>,
     vram_used: u64,
     gpu_id: u32,
     clients: [u32; MAX_CLIENTS],
@@ -100,12 +103,18 @@ pub struct RmServer {
     dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
 }
 
+fn pci_product_name(pci: Option<PciConfigIdentity>) -> Option<&'static [u8]> {
+    let id = pci?.vendor_device;
+    hardware::admit_pci_device(id as u16, (id >> 16) as u16).map(|product| product.name.as_bytes())
+}
+
 impl RmServer {
     pub const fn new() -> Self {
         Self {
             next_client_handle: 0xC1D0_0001,
             next_gpu_va: GPU_VA_BASE,
-            vram_total: DEFAULT_VRAM_BYTES,
+            adapter_pci: None,
+            live_vram_total: None,
             vram_used: 0,
             gpu_id: 0x0100,
             clients: [0; MAX_CLIENTS],
@@ -118,7 +127,7 @@ impl RmServer {
     pub fn init_zeroed(&mut self) {
         self.next_client_handle = 0xC1D0_0001;
         self.next_gpu_va = GPU_VA_BASE;
-        self.vram_total = DEFAULT_VRAM_BYTES;
+        self.set_adapter_pci_config(None);
         self.vram_used = 0;
         self.gpu_id = 0x0100;
     }
@@ -134,11 +143,38 @@ impl RmServer {
         self.gpu_id
     }
 
+    /// Refreshes per-start PCI identity and discards observations from the previous GSP session.
+    pub fn set_adapter_pci_config(&mut self, pci: Option<PciConfigIdentity>) {
+        self.adapter_pci = pci;
+        self.live_vram_total = None;
+    }
+
     /// Updates total usable VRAM reported by live GSP-RM `GspStaticConfigInfo::fb_length`.
     pub fn set_vram_total(&mut self, bytes: u64) {
-        if bytes != 0 {
-            self.vram_total = bytes;
+        if let Some(bytes) = NonZeroU64::new(bytes) {
+            self.live_vram_total = Some(bytes);
         }
+    }
+
+    fn vram_total(&self) -> u64 {
+        self.live_vram_total
+            .map_or(DEFAULT_VRAM_BYTES, NonZeroU64::get)
+    }
+
+    pub fn query_umdriver_private(
+        &self,
+        identity: Option<ProbedIdentity>,
+        adapter_id: u32,
+        out: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        fill_umdriver_private_for_adapter(
+            identity,
+            adapter_id,
+            self.gpu_id,
+            self.adapter_pci,
+            self.live_vram_total,
+            out,
+        )
     }
 
     fn has_client(&self, h_client: u32) -> bool {
@@ -287,13 +323,14 @@ impl RmServer {
         payload[0x00..0x04].copy_from_slice(&62147u32.to_le_bytes());
         const BRANCH: &[u8] = b"r620_97-3\0";
         payload[0x10..0x10 + BRANCH.len()].copy_from_slice(BRANCH);
-        let name: &[u8] = match identity.map(|id| id.arch_family) {
+        let fallback_name: &[u8] = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB\0",
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100\0",
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090\0",
             _ => b"NVIDIA GeForce RTX 5090\0",
         };
-        let n = name.len().min(64);
+        let name = pci_product_name(self.adapter_pci).unwrap_or(fallback_name);
+        let n = name.len().min(63);
         payload[0x50..0x50 + n].copy_from_slice(&name[..n]);
         Ok(())
     }
@@ -334,7 +371,7 @@ impl RmServer {
                 2 => {
                     let size = u64::from_le_bytes(payload[0x38..0x40].try_into().unwrap());
                     let align_sz = (size.saturating_add(0xfff)) & !0xfff;
-                    if self.vram_used.saturating_add(align_sz) <= self.vram_total {
+                    if self.vram_used.saturating_add(align_sz) <= self.vram_total() {
                         let off = self.vram_used;
                         self.vram_used = self.vram_used.saturating_add(align_sz);
                         payload[0x30..0x38].copy_from_slice(&off.to_le_bytes());
@@ -347,9 +384,10 @@ impl RmServer {
                 _ => NvStatus::OK,
             }
         };
-        let free = self.vram_total.saturating_sub(self.vram_used);
+        let total = self.vram_total();
+        let free = total.saturating_sub(self.vram_used);
         payload[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
-        payload[0x18..0x20].copy_from_slice(&self.vram_total.to_le_bytes());
+        payload[0x18..0x20].copy_from_slice(&total.to_le_bytes());
         payload[0x20..0x28].copy_from_slice(&free.to_le_bytes());
         Ok(())
     }
@@ -608,7 +646,7 @@ impl RmServer {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
                 // Live-verified [O] on RTX 5090 stock 621.01 (KiB counters):
-                let total_kb = (self.vram_total >> 10) as u32;
+                let total_kb = (self.vram_total() >> 10) as u32;
                 let reserved_kb = 420u32 * 1024;
                 let usable_kb = total_kb.saturating_sub(reserved_kb);
                 let used_kb = (self.vram_used >> 10) as u32;
@@ -727,7 +765,7 @@ impl RmServer {
                     pcie_gen: if chip_id == 0x1b2 { 5 } else { 3 },
                     pcie_width: 16,
                     vram_used_mb: (self.vram_used >> 20) as u32,
-                    vram_total_mb: (self.vram_total >> 20) as u32,
+                    vram_total_mb: (self.vram_total() >> 20) as u32,
                     pstate: 0,
                     ecc_errors: 0,
                     reserved: [0; 6],
@@ -1133,6 +1171,17 @@ pub fn fill_umdriver_private(
     gpu_id: u32,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    fill_umdriver_private_for_adapter(identity, adapter_id, gpu_id, None, None, out)
+}
+
+fn fill_umdriver_private_for_adapter(
+    identity: Option<ProbedIdentity>,
+    adapter_id: u32,
+    gpu_id: u32,
+    pci: Option<PciConfigIdentity>,
+    live_vram_total: Option<NonZeroU64>,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     let valid_size = matches!(
         out.len(),
         UMDRIVERPRIVATE_SIZE_621 | UMDRIVERPRIVATE_SIZE_582 | UMDRIVERPRIVATE_COMPACT_SIZE
@@ -1141,7 +1190,7 @@ pub fn fill_umdriver_private(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
 
-    let (arch_id, impl_id, rev_id, pci_dev_id) = match identity {
+    let (arch_id, impl_id, rev_id, fallback_pci_device) = match identity {
         Some(id) => {
             let dev = match id.arch_family {
                 crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
@@ -1158,6 +1207,8 @@ pub fn fill_umdriver_private(
         }
         None => (0x1b0, 0x2, 0xa1, 0x2b85),
     };
+    let pci_dev_id = pci.map_or(fallback_pci_device, |config| config.vendor_device >> 16);
+    let pci_rev = pci.map_or(rev_id, |config| u32::from(config.revision));
 
     // Live-verified [O] compact 0x040D format does not require an NVDA/NV** input header.
     if out.len() == UMDRIVERPRIVATE_COMPACT_SIZE {
@@ -1193,11 +1244,13 @@ pub fn fill_umdriver_private(
         .copy_from_slice(&chip_or_adapter.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
-    out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
-        .copy_from_slice(&0x1761_19dau32.to_le_bytes());
+    out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4].copy_from_slice(
+        &pci.map_or(0x1761_19da, |config| config.subsystem)
+            .to_le_bytes(),
+    );
     out[UMDRIVERPRIVATE_OFF_PCI_REV_ID..UMDRIVERPRIVATE_OFF_PCI_REV_ID + 4]
-        .copy_from_slice(&rev_id.to_le_bytes());
-    let ven_dev = (pci_dev_id << 16) | 0x10de;
+        .copy_from_slice(&pci_rev.to_le_bytes());
+    let ven_dev = pci.map_or((pci_dev_id << 16) | 0x10de, |config| config.vendor_device);
     out[UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID + 4]
         .copy_from_slice(&ven_dev.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_ARCH_ID..UMDRIVERPRIVATE_OFF_ARCH_ID + 4]
@@ -1267,12 +1320,13 @@ pub fn fill_umdriver_private(
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
         // Total local VRAM in bytes at `+0xb968` (`nvdxgdmal64.dll` `0x180004095` -> `cuDeviceTotalMem_v2`).
-        let vram_bytes: u64 = match identity.map(|id| id.arch_family) {
+        let fallback_vram = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24u64 * 1024 * 1024 * 1024,
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80u64 * 1024 * 1024 * 1024,
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32u64 * 1024 * 1024 * 1024,
             _ => 32_607u64 * 1024 * 1024, // 32607 MiB matching live RTX 5090 usable VRAM
         };
+        let vram_bytes = live_vram_total.map_or(fallback_vram, NonZeroU64::get);
         out[0xb968..0xb970].copy_from_slice(&vram_bytes.to_le_bytes());
         // Supported GPU RM class list at `+0xb998` (count) and `+0xb99c` (class IDs),
         // copied by `nvdxgdmal64.dll` (`0x1800040da`) and checked for compute class support
@@ -1333,12 +1387,14 @@ pub fn fill_umdriver_private(
         out[0xccb4..0xccb8].copy_from_slice(&1u32.to_le_bytes());
         out[0xccf4..0xccf8].copy_from_slice(&1u32.to_le_bytes());
         // UTF-16LE adapter name at `+0xccf8` (`nvdxgdmal64.dll` `0x180003b5a`, max 63 chars).
-        let name: &[u8] = match identity.map(|id| id.arch_family) {
+        let fallback_name: &[u8] = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB",
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100",
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090",
             _ => b"NVIDIA GeForce RTX 5090",
         };
+        let name = pci_product_name(pci).unwrap_or(fallback_name);
+        out[0xccf8..0xcd78].fill(0);
         for (i, &b) in name.iter().take(63).enumerate() {
             let off = 0xccf8 + i * 2;
             out[off] = b;
@@ -1803,6 +1859,72 @@ mod tests {
     use crate::gpu::gsp_boot::GspAbiVersion;
     use nv_win_abi::wddm::NVL_ESC_VERSION_1_2;
     use std::vec;
+
+    #[test]
+    fn umdriver_private_reports_observed_rtx5070_identity() {
+        let pci = crate::gpu::PciConfigIdentity {
+            mirror_base: 0x0009_2000,
+            vendor_device: 0x2f04_10de,
+            subsystem: 0x89e6_1043,
+            revision: 0xa1,
+        };
+        let vram_bytes = 12_820_938_752;
+        let mut rm = RmServer::new();
+        rm.set_adapter_pci_config(Some(pci));
+        rm.set_vram_total(vram_bytes);
+
+        let mut extended = vec![0; UMDRIVERPRIVATE_SIZE_621];
+        extended[0xccf8..0xcd78].fill(0xff);
+        rm.query_umdriver_private(None, 1, &mut extended).unwrap();
+        for (offset, expected) in [
+            (0x30, 0x2f04),
+            (0x34, 0x89e6_1043),
+            (0x38, 0xa1),
+            (0x3c, 0x2f04_10de),
+        ] {
+            assert_eq!(
+                u32::from_le_bytes(extended[offset..offset + 4].try_into().unwrap()),
+                expected
+            );
+        }
+        assert_eq!(
+            u64::from_le_bytes(extended[0xb968..0xb970].try_into().unwrap()),
+            vram_bytes
+        );
+        let (name, _) = extended[0xccf8..0xcd78].as_chunks::<2>();
+        let name = name
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .take_while(|unit| *unit != 0)
+            .collect::<std::vec::Vec<_>>();
+        assert_eq!(
+            std::string::String::from_utf16(&name).unwrap(),
+            "NVIDIA GeForce RTX 5070"
+        );
+        let mut kmd = [0; KmdAdapterInfo::SIZE];
+        rm.handle_kmd_adapter_info(None, &mut kmd).unwrap();
+        assert!(kmd[0x50..].starts_with(b"NVIDIA GeForce RTX 5070\0"));
+
+        let mut compact = vec![0; UMDRIVERPRIVATE_COMPACT_SIZE];
+        rm.query_umdriver_private(None, 1, &mut compact).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(compact[0x34..0x38].try_into().unwrap()),
+            0x2f04
+        );
+
+        rm.set_adapter_pci_config(None);
+        extended.fill(0);
+        rm.query_umdriver_private(None, 1, &mut extended).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(extended[0x30..0x34].try_into().unwrap()),
+            0x2b85
+        );
+        assert_eq!(
+            u64::from_le_bytes(extended[0xb968..0xb970].try_into().unwrap()),
+            32_607 * 1024 * 1024
+        );
+    }
 
     #[test]
     fn rm_server_alloc_dup_control_free_over_admin_ioctl() {
