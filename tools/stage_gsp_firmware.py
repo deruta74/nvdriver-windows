@@ -281,6 +281,36 @@ def locate_driver_store(override: Optional[str]) -> Path:
     return Path(dirs[-1])
 
 
+def replace_firmware(staged_dir: Path, out_dir: Path, filenames: list[str]) -> None:
+    backup_dir = staged_dir / "previous"
+    backup_dir.mkdir()
+    replaced = []
+    try:
+        for name in filenames:
+            dst = out_dir / name
+            backup = backup_dir / name
+            if dst.exists():
+                shutil.copy2(dst, backup)
+            (staged_dir / name).replace(dst)
+            replaced.append((dst, backup))
+    except (OSError, KeyboardInterrupt):
+        rollback_failed = False
+        for dst, backup in reversed(replaced):
+            try:
+                if backup.exists():
+                    backup.replace(dst)
+                else:
+                    dst.unlink()
+            except OSError as rollback_error:
+                rollback_failed = True
+                print(f"Could not restore {dst}: {rollback_error}", file=sys.stderr)
+        if rollback_failed:
+            recovery_dir = staged_dir.with_name(f"{staged_dir.name}-recovery")
+            backup_dir.replace(recovery_dir)
+            print(f"Previous firmware backups are in {recovery_dir}", file=sys.stderr)
+        raise
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--driver-store", help="Path to local DriverStore nv_dispi.inf_amd64_* folder")
@@ -323,29 +353,23 @@ def main() -> int:
         f"code={hex(cod_off)} image={len(bl_arch[0x27])} B"
     )
 
-    gsp_dst = out_dir / "gsp_ga10x.bin"
-    fmc_dst = out_dir / "fmc_gb202.bin"
-    bl_dst = out_dir / "bootloader_gb202.bin"
-
+    filenames = [gsp_src.name, "fmc_gb202.bin", "bootloader_gb202.bin"]
     out_dir.mkdir(parents=True, exist_ok=True)
-    if has_ucodes:
-        # Leave the existing firmware untouched if the archive cannot be replaced.
-        with tempfile.TemporaryDirectory(dir=out_dir) as temporary_dir:
-            temporary_ucodes = Path(temporary_dir) / ucodes_src.name
-            shutil.copyfile(ucodes_src, temporary_ucodes)
-            temporary_ucodes.replace(ucodes_dst)
+    with tempfile.TemporaryDirectory(dir=out_dir) as temporary_dir:
+        staged_dir = Path(temporary_dir)
+        shutil.copy2(gsp_src, staged_dir / gsp_src.name)
+        (staged_dir / "fmc_gb202.bin").write_bytes(fmc_elf)
+        (staged_dir / "bootloader_gb202.bin").write_bytes(bl_nvfw)
+        if has_ucodes:
+            shutil.copyfile(ucodes_src, staged_dir / ucodes_src.name)
+            filenames.append(ucodes_src.name)
+        else:
+            print(f"Optional {ucodes_src.name} is absent from {store_dir}", file=sys.stderr)
 
-    shutil.copy2(gsp_src, gsp_dst)
-    fmc_dst.write_bytes(fmc_elf)
-    bl_dst.write_bytes(bl_nvfw)
+        replace_firmware(staged_dir, out_dir, filenames)
 
-    staged = [gsp_dst, fmc_dst, bl_dst]
-    if has_ucodes:
-        staged.append(ucodes_dst)
-    else:
-        print(f"Optional {ucodes_src.name} is absent from {store_dir}", file=sys.stderr)
-
-    for p in staged:
+    for name in filenames:
+        p = out_dir / name
         raw = p.read_bytes()
         print(f"Staged {p} ({len(raw)} bytes, SHA-256: {hashlib.sha256(raw).hexdigest()})")
     return 0
