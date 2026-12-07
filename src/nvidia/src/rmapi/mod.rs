@@ -1531,8 +1531,9 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     // +0x038: MaxQueuedFlipOnVSync = 1, +0x03c: FlipCaps (FlipOnVSyncMmIo bit 1 = 0x2)
     out[0x038..0x03C].copy_from_slice(&1u32.to_le_bytes());
     out[0x03C..0x040].copy_from_slice(&0x2u32.to_le_bytes());
-    // +0x040: SchedulingCaps (MultiEngineAware|PreemptionAware|NoDmaPatching|CancelCommandAware = 0x1d)
-    out[0x040..0x044].copy_from_slice(&0x1du32.to_le_bytes());
+    // +0x040: SchedulingCaps. HwQueuePacketCap (bits 7–10) allows one DMA packet per node.
+    let scheduling_caps = 0x1du32 | (1 << 7);
+    out[0x040..0x044].copy_from_slice(&scheduling_caps.to_le_bytes());
     // +0x044: MemoryManagementCaps (DedicatedPagingEngine bit 1 | VirtualAddressingSupported bit 5 | GpuMmuSupported bit 6 = 0x62)
     out[0x044..0x048].copy_from_slice(&0x0000_0062u32.to_le_bytes());
     // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
@@ -2914,6 +2915,16 @@ mod tests {
         assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
         fill_node_metadata(3, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 7); // Compute
+    }
+
+    #[test]
+    fn driver_caps_limit_hardware_queue_to_one_packet_per_node() {
+        let mut caps = [0u8; 0x250];
+        fill_driver_caps_baseline(&mut caps).unwrap();
+
+        let scheduling = u32::from_le_bytes(caps[0x040..0x044].try_into().unwrap());
+        assert_eq!((scheduling >> 7) & 0x0f, 1);
+        assert_eq!(scheduling & !(0x0f << 7), 0x1d);
     }
 
     #[test]

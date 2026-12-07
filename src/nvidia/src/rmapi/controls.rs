@@ -815,7 +815,8 @@ pub fn dispatch_rm_control_with_gpu_id(
             if params.len() < 0x10c {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            NvStatus::OK
+            // The CPU fallback cannot supply a GPU UUID and its returned length.
+            NvStatus::NOT_SUPPORTED
         }
         cmd::NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS => {
             if params.len() < 16 {
@@ -1007,5 +1008,41 @@ pub fn dispatch_rm_control_with_gpu_id(
         }
         cmd::NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO => NvStatus::OK,
         _ => NvStatus::NOT_SUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cmd, dispatch_rm_control_with_gpu_id, NvStatus};
+
+    #[test]
+    fn uuid_from_gpu_id_preserves_output_when_unavailable() {
+        let gpu_id = 0x0100u32;
+        let mut params = [0xa5; 0x10c];
+        params[0..4].copy_from_slice(&gpu_id.to_le_bytes());
+        params[4..8].fill(0);
+        let original = params;
+
+        assert_eq!(
+            dispatch_rm_control_with_gpu_id(
+                None,
+                gpu_id,
+                cmd::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
+                &mut params,
+            ),
+            NvStatus::NOT_SUPPORTED,
+        );
+        assert_eq!(params, original);
+
+        assert_eq!(
+            dispatch_rm_control_with_gpu_id(
+                None,
+                gpu_id,
+                cmd::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
+                &mut params[..0x10b],
+            ),
+            NvStatus::INVALID_ARGUMENT,
+        );
+        assert_eq!(params, original);
     }
 }
