@@ -57,16 +57,14 @@ use nv_win_abi::wddm::{
 use nv_win_abi::NtStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
-use nv_win_core::gpu::GpuAdapter;
-use nv_win_core::gpu::MmioAccess;
+use nv_win_core::gpu::{GpuAdapter, MmioAccess, PciConfigIdentity};
 use nv_win_core::mmu::{
     encode_dual_pde0_v3, encode_pde_v3, encode_pte_v3_with_kind, Aperture, Protection, Pte,
     V3_PDE_INVALID,
 };
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
-    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
-    fill_umdriver_private, RmServer,
+    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4, RmServer,
 };
 use nv_win_core::wddm_state::{WddmAllocationDesc, WddmState};
 
@@ -1724,6 +1722,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     // Attempt live DriverStore GSP-RM boot (coherent DMA + FSP CoT + WPR2 + LibOS3 + R620 MCTP).
     // Pre-GSP GPUs or unstaged environments cleanly fall back to local RmServer mode.
+    let mut live_vram_bytes = 0;
     if !ctx.gsp_session.is_null() {
         let mut sbr_restart_pending = false;
         if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2 {
@@ -1876,8 +1875,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                     }
                 }
             }
-            if gsp.ready && gsp.static_info.fb_length != 0 {
-                ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
+            if gsp.ready {
+                live_vram_bytes = gsp.static_info.fb_length;
             }
             // Ensure GB202 BAR1 is in PHYSICAL VID_MEM mode (base 0) so CPU BAR1 writes
             // (D3DKMTLock2 on Segment 1) land 1:1 at the exact VRAM offset mapped by GPU PTEs.
@@ -1938,6 +1937,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         }
     }
 
+    ctx.rm_server
+        .set_adapter_pci_config(PciConfigIdentity::read(&ctx.bar0_map));
+    ctx.rm_server.set_vram_total(live_vram_bytes);
     set_active_adapter_ctx(ctx as *mut WddmAdapterContext);
     unsafe { start_hw_completion_poller(ctx) };
 
@@ -1972,6 +1974,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     if !ctx.gsp_session.is_null() {
         unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
     }
+    ctx.rm_server.set_adapter_pci_config(None);
     ctx.adapter.stop();
     unsafe { ctx.bar0_map.unmap() };
     unsafe { klog::flush_to_file() };
@@ -2328,7 +2331,10 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         unsafe { core::slice::from_raw_parts(q.input_data.cast::<u8>(), 0x10) };
                     out[..0x10].copy_from_slice(inp);
                 }
-                match fill_umdriver_private(ctx.adapter.identity, 1, ctx.rm_server.gpu_id(), out) {
+                match ctx
+                    .rm_server
+                    .query_umdriver_private(ctx.adapter.identity, 1, out)
+                {
                     Ok(()) => NtStatus::SUCCESS.raw(),
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
