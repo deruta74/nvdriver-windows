@@ -31,6 +31,10 @@ use nv_win_abi::NvStatus;
 
 /// BAR0 mirror of PCI Configuration Space offset `0x00` (Vendor ID [15:0], Device ID [31:16]).
 pub const NV_PCFG_VENDOR_DEVICE: u32 = 0x0008_8000;
+/// PCI configuration mirror on Hopper and Blackwell GB20x.
+const NV_EP_PCFGM_BASE: u32 = 0x0009_2000;
+/// BAR0 value returned when an MMIO read raises a PRI fault.
+const PRI_FAULT_READ: u32 = 0xbadf_1100;
 /// NVIDIA PCI Vendor ID (`0x10DE`).
 pub const PCI_VENDOR_ID_NVIDIA: u16 = 0x10de;
 
@@ -39,6 +43,49 @@ pub const PCI_VENDOR_ID_NVIDIA: u16 = 0x10de;
 pub trait MmioAccess {
     fn read32(&self, offset: u32) -> u32;
     fn write32(&mut self, offset: u32, value: u32);
+}
+
+/// Type 0 PCI header fields carried by the R620 GSP initialization message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciConfigIdentity {
+    pub mirror_base: u32,
+    pub vendor_device: u32,
+    pub subsystem: u32,
+    pub revision: u8,
+}
+
+impl PciConfigIdentity {
+    pub fn read(mmio: &impl MmioAccess) -> Option<Self> {
+        for mirror_base in [NV_EP_PCFGM_BASE, NV_PCFG_VENDOR_DEVICE] {
+            let vendor_device = mmio.read32(mirror_base);
+            if vendor_device as u16 != PCI_VENDOR_ID_NVIDIA
+                || matches!(vendor_device >> 16, 0 | 0xffff)
+            {
+                continue;
+            }
+
+            let header = mmio.read32(mirror_base + 0x0c);
+            if header == PRI_FAULT_READ || (header >> 16) & 0x7f != 0 {
+                continue;
+            }
+
+            let class_revision = mmio.read32(mirror_base + 0x08);
+            let subsystem = mmio.read32(mirror_base + 0x2c);
+            if matches!(class_revision, 0 | u32::MAX | PRI_FAULT_READ)
+                || matches!(subsystem, u32::MAX | PRI_FAULT_READ)
+            {
+                continue;
+            }
+
+            return Some(Self {
+                mirror_base,
+                vendor_device,
+                subsystem,
+                revision: class_revision as u8,
+            });
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,20 +227,93 @@ impl GpuAdapter {
 mod tests {
     use super::*;
 
-    struct MockMmio {
+    struct MockMmio<'a> {
         boot0: u32,
         boot42: u32,
+        pci_registers: &'a [(u32, u32)],
     }
 
-    impl MmioAccess for MockMmio {
+    impl MmioAccess for MockMmio<'_> {
         fn read32(&self, offset: u32) -> u32 {
             match offset {
                 NV_PMC_BOOT_0 => self.boot0,
                 NV_PMC_BOOT_42 => self.boot42,
-                _ => 0,
+                _ => self
+                    .pci_registers
+                    .iter()
+                    .find(|(address, _)| *address == offset)
+                    .map_or(0, |(_, value)| *value),
             }
         }
         fn write32(&mut self, _offset: u32, _value: u32) {}
+    }
+
+    #[test]
+    fn reads_gsp_pci_identity_for_gb205_and_gb202() {
+        for (vendor_device, subsystem) in [(0x2f04_10de, 0x89e6_1043), (0x2b85_10de, 0x1761_19da)] {
+            let mmio = MockMmio {
+                boot0: 0,
+                boot42: 0,
+                pci_registers: &[
+                    (0x0009_2000, vendor_device),
+                    (0x0009_2008, 0x0300_00a1),
+                    (0x0009_200c, 0x0080_0000),
+                    (0x0009_202c, subsystem),
+                    (0x0008_8000, 0x2b85_10de),
+                ],
+            };
+            assert_eq!(
+                PciConfigIdentity::read(&mmio),
+                Some(PciConfigIdentity {
+                    mirror_base: 0x0009_2000,
+                    vendor_device,
+                    subsystem,
+                    revision: 0xa1,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_unreadable_gsp_pci_identity() {
+        for registers in [
+            &[(0x0009_2000, u32::MAX)][..],
+            &[(0x0009_2000, 0x2f04_10de)],
+            &[
+                (0x0009_2000, 0x2f04_10de),
+                (0x0009_2008, 0x0300_00a1),
+                (0x0009_202c, 0xbadf_1100),
+            ],
+            &[
+                (0x0009_2000, 0x2f04_10de),
+                (0x0009_2008, 0x0300_00a1),
+                (0x0009_200c, 0x0001_0000),
+            ],
+        ] {
+            let mmio = MockMmio {
+                boot0: 0,
+                boot42: 0,
+                pci_registers: registers,
+            };
+            assert_eq!(PciConfigIdentity::read(&mmio), None);
+        }
+    }
+
+    #[test]
+    fn reads_the_legacy_pci_mirror_when_the_new_window_is_unavailable() {
+        let mmio = MockMmio {
+            boot0: 0,
+            boot42: 0,
+            pci_registers: &[
+                (0x0009_2000, u32::MAX),
+                (0x0008_8000, 0x2b85_10de),
+                (0x0008_8008, 0x0300_00a1),
+                (0x0008_802c, 0x1761_19da),
+            ],
+        };
+        let config = PciConfigIdentity::read(&mmio).unwrap();
+        assert_eq!(config.mirror_base, 0x0008_8000);
+        assert_eq!(config.subsystem, 0x1761_19da);
     }
 
     #[test]
@@ -215,6 +335,7 @@ mod tests {
         let bad_mmio = MockMmio {
             boot0: u32::MAX,
             boot42: u32::MAX,
+            pci_registers: &[],
         };
         assert_eq!(
             adapter.start_with_mmio(bar0, bar1, &bad_mmio),
@@ -225,6 +346,7 @@ mod tests {
         let gb202 = MockMmio {
             boot0: 0,
             boot42: (0x1b2 << 20) | (0xa << 16) | (0x1 << 12),
+            pci_registers: &[],
         };
         let id = adapter.start_with_mmio(bar0, bar1, &gb202).unwrap();
         assert_eq!(id.arch_family, ArchFamily::Blackwell2);

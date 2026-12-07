@@ -32,7 +32,7 @@ impl Drop for GspLockGuard<'_> {
         self.lock.store(0, Ordering::Release);
     }
 }
-use crate::gsp_session::GspRuntimeSession;
+use crate::gsp_session::{GspRuntimeSession, GspStartError};
 use crate::hw_exec::HwExecManager;
 use crate::klog;
 use crate::nt::{
@@ -1828,7 +1828,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             };
             // If GSP boot failed (e.g. prior FECS/GR fault left GPU dirty even with WPR2 clear),
             // trigger sanctioned PCIe FLR/SBR via pci.sys and retry GSP boot once.
-            if !gsp.ready && gsp_res.is_err() {
+            if !gsp.ready && matches!(gsp_res, Err(GspStartError::Boot(_))) {
                 klog::record(b"GspFlr", 1, 0, 0, 0);
                 unsafe { ctx.bar0_map.unmap() };
                 let flr_st = unsafe { try_function_level_reset(ctx.physical_device_object) };
@@ -1908,7 +1908,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             klog::record(
                 b"GspDone",
                 u64::from(gsp.ready),
-                u64::from(gsp_res.err().map_or(0u32, |e| e.0)),
+                u64::from(gsp_res.err().map_or(0u32, |e| e.status().0)),
                 u64::from(pci_bus),
                 u64::from(b1_lo_after),
             );
@@ -1920,7 +1920,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                         .as_ptr()
                         .cast(),
                     u32::from(gsp.ready),
-                    gsp_res.err().map_or(0u32, |e| e.0),
+                    gsp_res.err().map_or(0u32, |e| e.status().0),
                 );
             }
         }
