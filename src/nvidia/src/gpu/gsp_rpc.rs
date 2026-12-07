@@ -826,6 +826,34 @@ pub struct GspSystemInfo {
     pub host_page_size: u64,            // +0x398 host PAGE_SIZE (0x1000)
 }
 
+/// Windows driver metadata in R620 GSP initialization tags 0x1101 and 0x1102.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R620GspDriver {
+    version: [u8; 8],
+    build: u32,
+}
+
+impl R620GspDriver {
+    const WINDOWS_621_01: Self = Self {
+        version: *b"621.01\0\0",
+        build: 0x0255_94e5,
+    };
+
+    /// Selects the known Windows metadata using the ELF `.fwversion` string.
+    /// Firmware without a verified mapping retains the original 621.01 values.
+    pub fn for_windows_firmware(firmware_version: &[u8]) -> Self {
+        match firmware_version {
+            // Windows 621.40 uses firmware 620.73.04. Its GSP init builder
+            // references "621.40" at 0x1401ae941 and writes 0x1102 at 0x1401ae979.
+            b"620.73.04" => Self {
+                version: *b"621.40\0\0",
+                build: 0,
+            },
+            _ => Self::WINDOWS_621_01,
+        }
+    }
+}
+
 impl GspSystemInfo {
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
         if out.len() < GSP_SET_SYSTEM_INFO_BYTES {
@@ -871,8 +899,16 @@ impl GspSystemInfo {
 
     /// Encodes the R620 (`621.01` `0x1401adba0`) `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`) 64-bit
     /// TLV input stream containing PCI identity, BAR0/1/2/IO addresses, BDF, bus/OS types,
-    /// VA/page-size config, feature masks, and `"NVRM"` / `"621.01"` version tags.
+    /// VA/page-size config, feature masks, and the Windows 621.01 version tags.
     pub fn encode_r620_gsp_init_tlv(&self, out: &mut [u8]) -> Result<usize, Error> {
+        self.encode_r620_gsp_init_tlv_with_driver(out, R620GspDriver::WINDOWS_621_01)
+    }
+
+    pub fn encode_r620_gsp_init_tlv_with_driver(
+        &self,
+        out: &mut [u8],
+        driver: R620GspDriver,
+    ) -> Result<usize, Error> {
         let host_pg = if self.host_page_size != 0 {
             self.host_page_size as u32
         } else {
@@ -936,11 +972,11 @@ impl GspSystemInfo {
             // Tag 0x1100: driver tag string "NVRM\0" (len 5)
             0x0000_0005_3000_1100,
             u64::from_le_bytes(*b"NVRM\0\0\0\0"),
-            // Tag 0x1101: driver version string "621.01\0" (len 7)
+            // Tag 0x1101: null-terminated Windows driver version (len 7).
             0x0000_0007_3000_1101,
-            u64::from_le_bytes(*b"621.01\0\0"),
-            // Tag 0x1102: build CL (`0x025594e5` matching 621.01 gsp_ga10x.bin 0x1938bec)
-            0x0255_94e5_0000_1102,
+            u64::from_le_bytes(driver.version),
+            // Tag 0x1102: inline build CL.
+            (u64::from(driver.build) << 32) | 0x0000_1102,
             // Tag 0x1110: ABI revision = 3 (verified at 621.01 0x1401ae77f)
             0x0000_0003_0000_1110,
             // Tag 0x3070 + 0x3071: minimal registry entry ("RmGspLogLevel\0" = 0) so rm.elf
@@ -1468,6 +1504,39 @@ impl ContinuationAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r620_init_carries_the_windows_driver_metadata_for_the_loaded_firmware() {
+        let sys = GspSystemInfo::default();
+        for (firmware, version, build) in [
+            (&b"620.67.01"[..], *b"621.01\0\0", 0x0255_94e5_u64),
+            (&b"620.73.04"[..], *b"621.40\0\0", 0),
+            (&b"620.85.01"[..], *b"621.01\0\0", 0x0255_94e5),
+        ] {
+            let mut payload = [0; 512];
+            let length = sys
+                .encode_r620_gsp_init_tlv_with_driver(
+                    &mut payload,
+                    R620GspDriver::for_windows_firmware(firmware),
+                )
+                .unwrap();
+            let expected = [
+                0x0000_0007_3000_1101,
+                u64::from_le_bytes(version),
+                (build << 32) | 0x0000_1102,
+                0x0000_0003_0000_1110,
+            ];
+            let (words, remainder) = payload[..length].as_chunks::<8>();
+            assert!(remainder.is_empty());
+            assert!(words
+                .iter()
+                .copied()
+                .map(u64::from_le_bytes)
+                .skip_while(|word| *word != expected[0])
+                .take(expected.len())
+                .eq(expected));
+        }
+    }
 
     #[test]
     fn r620_mctp_nvdm_roundtrip_and_boot_phase() {
