@@ -157,6 +157,8 @@ enum Msg620 {
 pub struct GspRuntimeSession {
     pub ready: bool,
     dma_owner: GspDmaOwner,
+    sysmem_flush_programmed: bool,
+    frts_sysmem_programmed: bool,
     pub phase: BootPhase,
     pub queues: Queues,
     /// Monotonic R620 V2 `cmdq` write pointer mirrored to `BAR0[NV_PGSP_QUEUE_HEAD_0]` (`0x110c00`).
@@ -639,7 +641,7 @@ impl GspRuntimeSession {
     #[inline(never)]
     pub unsafe fn stop_live(&mut self, bar0: &mut MappedBar0) {
         if self.dma_owner.can_release() && !self.ready {
-            self.release_dma();
+            self.release_dma_with_mmio(bar0);
             return;
         }
         // A halted GSP does not prove that an incomplete FSP CoT handoff has stopped DMA.
@@ -711,8 +713,7 @@ impl GspRuntimeSession {
             u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI)),
         );
         if halted {
-            fsp::program_sysmem_flush(bar0, 0);
-            self.release_dma();
+            self.release_dma_with_mmio(bar0);
         } else {
             // Keep DMA pinned rather than freeing memory while GSP could still touch it.
             klog::record(b"GspLeakDm", 1, 0, 0, 0);
@@ -741,7 +742,7 @@ impl GspRuntimeSession {
     /// Releases all coherent DMA buffers owned by this session.
     #[inline(never)]
     fn release_dma(&mut self) {
-        if !self.dma_owner.can_release() {
+        if !self.dma_owner.can_release() || self.boot_dma_registers_live() {
             return;
         }
         self.ready = false;
@@ -826,13 +827,32 @@ impl GspRuntimeSession {
         }
     }
 
+    fn boot_dma_registers_live(&self) -> bool {
+        self.sysmem_flush_programmed || self.frts_sysmem_programmed
+    }
+
+    fn release_dma_with_mmio(&mut self, bar0: &mut MappedBar0) {
+        if self.dma_owner.can_release() {
+            if self.frts_sysmem_programmed {
+                self.frts_sysmem_programmed = !fsp::clear_frts_sysmem_scratch(bar0);
+            }
+            if self.sysmem_flush_programmed {
+                self.sysmem_flush_programmed = !fsp::clear_sysmem_flush(bar0);
+            }
+            if self.boot_dma_registers_live() {
+                klog::record(b"GspDmaRegs", 1, 0, 0, 0);
+            }
+        }
+        self.release_dma();
+    }
+
     /// Reclaims a previous session's buffers after the PCI bus confirms a completed reset.
     ///
     /// # Safety
     /// The caller must have received `STATUS_SUCCESS` for a reset of this GPU.
-    pub unsafe fn release_dma_after_reset(&mut self) {
+    pub unsafe fn release_dma_after_reset(&mut self, bar0: &mut MappedBar0) {
         self.dma_owner = GspDmaOwner::Host;
-        self.release_dma();
+        self.release_dma_with_mmio(bar0);
     }
 
     /// Destroys a NonPagedPool `GspRuntimeSession` pointer safely.
@@ -858,12 +878,11 @@ impl GspRuntimeSession {
         bar2_info: PciResourceBar,
         pci_bus: u32,
     ) -> Result<(), GspStartError> {
-        if !self.dma_owner.can_release() {
+        self.release_dma_with_mmio(bar0);
+        if !self.dma_owner.can_release() || self.boot_dma_registers_live() {
             klog::record(b"GspDmaBusy", 1, 0, 0, 0);
             return Err(GspStartError::DmaStillInUse);
         }
-        self.release_dma();
-
         // Pre-flight WPR2 guard (`kgspIsWpr2Up_GH100`, `621.01` `0x140955850`): if WPR2 is
         // already locked from an abnormal prior shutdown, FSP will refuse a second CoT.
         if identity.gsp_firmware.is_none() || identity.arch_family != ArchFamily::Blackwell2 {
@@ -881,12 +900,15 @@ impl GspRuntimeSession {
         }
         let pci_config =
             PciConfigIdentity::read(bar0).ok_or(GspStartError::PciIdentityUnavailable)?;
-        unsafe {
+        let result = unsafe {
             self.start_validated_gpu(
                 bar0, identity, bar0_info, bar1_info, bar2_info, pci_bus, pci_config,
             )
+        };
+        if result.is_err() {
+            self.release_dma_with_mmio(bar0);
         }
-        .map_err(GspStartError::Boot)
+        result.map_err(GspStartError::Boot)
     }
 
     #[inline(never)]
@@ -947,7 +969,7 @@ impl GspRuntimeSession {
             fmc.image.len() as u64,
         );
 
-        // 2. Allocate & program sysmem flush page (`FBHUB0_FLUSH_SYSMEM_HI/LO`).
+        // 2. Allocate and program the sysmem flush page for the FSP handoff.
         let boot_max_phys = 0xffff_ffffu64;
         self.sysmem_flush_dma = unsafe {
             DmaAllocation::alloc_coherent(GSP_PAGE as usize, boot_max_phys)
@@ -957,6 +979,7 @@ impl GspRuntimeSession {
             self.release_dma();
             return Err(NvStatus::INSUFFICIENT_RESOURCES);
         };
+        self.sysmem_flush_programmed = true;
         fsp::program_sysmem_flush(bar0, flush_dma);
 
         // 3. Stage RISC-V bootloader into coherent DMA.
@@ -1519,7 +1542,6 @@ impl GspRuntimeSession {
             self.release_dma();
             return Err(NvStatus::INSUFFICIENT_RESOURCES);
         };
-        fsp::program_frts_sysmem_scratch(bar0, frts_sysmem_pa, FRTS_BYTES);
         let frts_off = (0x02_0000u64 + GB20X_PMU_RESERVED + 0x1_ffff) & !0x1_ffff;
         fsp::write_cot_packet_with_frts_sysmem(
             &mut self.wire_buf[..COT_PACKET_BYTES],
@@ -1547,8 +1569,11 @@ impl GspRuntimeSession {
             0,
         );
 
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // Publish FRTS only after the CoT packet is ready to submit.
         self.dma_owner = GspDmaOwner::FspHandoff;
+        self.frts_sysmem_programmed = true;
+        fsp::program_frts_sysmem_scratch(bar0, frts_sysmem_pa, FRTS_BYTES);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         fsp::send(bar0, &self.wire_buf[..COT_PACKET_BYTES])?;
 
         // Poll FSP reply up to 5 seconds.

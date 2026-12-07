@@ -285,6 +285,27 @@ pub fn program_sysmem_flush(io: &mut impl MmioAccess, dma: u64) {
     io.write32(FBHUB0_FLUSH_SYSMEM_LO, dma as u32);
 }
 
+/// Invalidates FRTS before clearing its address and verifies the PCIe writes reached the device.
+pub fn clear_frts_sysmem_scratch(io: &mut impl MmioAccess) -> bool {
+    // Invalidate the FRTS region before changing either half of its address.
+    io.write32(NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_SIZE, 0);
+    io.write32(NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_LO, 0);
+    io.write32(NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_HI, 0);
+    [
+        NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_SIZE,
+        NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_LO,
+        NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_HI,
+    ]
+    .into_iter()
+    .all(|offset| io.read32(offset) == 0)
+}
+
+/// Clears the published flush page and reads it back before the caller can free the page.
+pub fn clear_sysmem_flush(io: &mut impl MmioAccess) -> bool {
+    program_sysmem_flush(io, 0);
+    io.read32(FBHUB0_FLUSH_SYSMEM_HI) == 0 && io.read32(FBHUB0_FLUSH_SYSMEM_LO) == 0
+}
+
 pub fn boot_complete(io: &impl MmioAccess) -> bool {
     io.read32(THERM_FSP_BOOT_COMPLETE) == FSP_BOOT_SUCCESS
 }
@@ -350,6 +371,54 @@ pub fn gsp_released(io: &impl MmioAccess) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clears_dma_addresses_after_invalidating_frts() {
+        #[derive(Default)]
+        struct Writes {
+            writes: [(u32, u32); 5],
+            next: usize,
+            unreadable: bool,
+        }
+        impl MmioAccess for Writes {
+            fn read32(&self, offset: u32) -> u32 {
+                assert!(self.writes[..self.next].contains(&(offset, 0)));
+                if self.unreadable && offset == FBHUB0_FLUSH_SYSMEM_LO {
+                    u32::MAX
+                } else {
+                    0
+                }
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.writes[self.next] = (offset, value);
+                self.next += 1;
+            }
+        }
+
+        let mut io = Writes::default();
+        assert!(clear_frts_sysmem_scratch(&mut io));
+        assert!(clear_sysmem_flush(&mut io));
+        assert_eq!(
+            io.writes,
+            [
+                (NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_SIZE, 0),
+                (NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_LO, 0),
+                (NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_HI, 0),
+                (FBHUB0_FLUSH_SYSMEM_HI, 0),
+                (FBHUB0_FLUSH_SYSMEM_LO, 0),
+            ]
+        );
+        let mut inaccessible = Writes {
+            unreadable: true,
+            ..Writes::default()
+        };
+        assert!(!clear_sysmem_flush(&mut inaccessible));
+        assert_eq!(
+            &inaccessible.writes[..inaccessible.next],
+            &[(FBHUB0_FLUSH_SYSMEM_HI, 0), (FBHUB0_FLUSH_SYSMEM_LO, 0)],
+        );
+    }
 
     #[test]
     fn builds_gb202_cot_packet_and_fmc_args() {
