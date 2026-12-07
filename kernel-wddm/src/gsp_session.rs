@@ -1635,11 +1635,13 @@ impl GspRuntimeSession {
         bar0.write32(NV_PGSP_MSGQ_TAIL_0, self.msgq_read_ptr);
         bar0.write32(NV_PGSP_QUEUE_HEAD_0, self.cmdq_write_ptr);
         let dl_init = now_us().saturating_add(10_000_000);
-        let mut init_done = false;
         let mut nocat_count: u64 = 0;
-        let mut gmc_resp_len: usize = 0;
-        while now_us() < dl_init {
+        let static_info = loop {
             let left = dl_init.saturating_sub(now_us());
+            if left == 0 {
+                self.log_hw_state(b"GspInitTo", bar0);
+                return Err(NvStatus::TIMEOUT);
+            }
             match self.recv_msg_620(bar0, left.min(250_000))? {
                 None => {}
                 Some(Msg620::Rpc(rpc, plen)) => {
@@ -1671,8 +1673,6 @@ impl GspRuntimeSession {
                         }
                         self.release_ucodes_dma();
                         self.phase = BootPhase::InitDoneReceived;
-                        init_done = true;
-                        break;
                     }
                 }
                 Some(Msg620::GmcApi(hdr, plen)) => {
@@ -1688,44 +1688,38 @@ impl GspRuntimeSession {
                             self.log_hw_state(b"GspGmcEr", bar0);
                             return Err(NvStatus(hdr.param));
                         }
-                        gmc_resp_len = plen;
                         let pstart = MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES;
-                        if pstart + plen <= self.scratch.len() {
-                            if let Ok(info) = GspStaticConfigInfo::decode_r620_gsp_init_tlv(
-                                &self.scratch[pstart..pstart + plen],
-                            ) {
-                                self.static_info = info;
-                            }
-                        }
-                        klog::record_u64x2(
-                            b"GspStat0",
-                            self.static_info.fb_length,
-                            self.static_info.bar1_pde_base,
-                        );
-                        klog::record_u64x2(
-                            b"GspStat1",
-                            self.static_info.bar2_pde_base,
-                            (u64::from(self.static_info.internal_client) << 32)
-                                | u64::from(self.static_info.internal_device),
-                        );
-                        self.release_ucodes_dma();
-                        self.phase = BootPhase::Ready;
-                        self.ready = true;
-                        init_done = true;
-                        break;
+                        let info = self.scratch.get(pstart..).and_then(|payload| {
+                            GspStaticConfigInfo::decode_r620_gsp_init_reply(
+                                hdr.size,
+                                payload.get(..plen)?,
+                            )
+                            .ok()
+                        });
+                        let Some(info) = info else {
+                            self.log_hw_state(b"GspBadCfg", bar0);
+                            return Err(NvStatus::INVALID_DATA);
+                        };
+                        break info;
                     }
                 }
             }
-        }
-        let _ = gmc_resp_len;
-        if !init_done {
-            self.log_hw_state(b"GspInitTo", bar0);
-            return Err(NvStatus::TIMEOUT);
-        }
+        };
 
-        // Under R620 (`621.01` `0x1401b9dad..0x1401b9e14`), `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`)
-        // returns `GspStaticConfigInfo` directly as its TLV response and transitions GSP-RM to
-        // ready without legacy R580 `GET_GSP_STATIC_INFO (0x41)` / `GSP_INIT_POST_OBJGPU (0x4a)`.
+        // R620 supplies the static configuration in the GMCAPI reply. The init event alone
+        // does not supply the handles needed for live RM controls and hardware execution.
+        self.static_info = static_info;
+        klog::record_u64x2(
+            b"GspStat0",
+            static_info.fb_length,
+            static_info.bar1_pde_base,
+        );
+        klog::record_u64x2(
+            b"GspStat1",
+            static_info.bar2_pde_base,
+            (u64::from(static_info.internal_client) << 32) | u64::from(static_info.internal_device),
+        );
+        self.release_ucodes_dma();
         self.phase = BootPhase::Ready;
         self.ready = true;
         self.internal_subdevice = self.static_info.internal_subdevice;

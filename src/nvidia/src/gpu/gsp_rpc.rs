@@ -336,6 +336,7 @@ pub enum Error {
     BadVersion,
     BadSignature,
     BadLength,
+    MissingStaticConfig,
     BadChecksum,
     StaleMessage,
     QueueFull,
@@ -1095,7 +1096,17 @@ impl GspStaticConfigInfo {
     /// Decodes an R620 `GMCAPI_CMD_GSP_INIT` (`0x0101_0001`) 64-bit TLV response stream
     /// (walker verified at `621.01` `0x14064a0e0`, tag table at `0x1401b35a0`) into
     /// `GspStaticConfigInfo`.
+    pub fn decode_r620_gsp_init_reply(declared_len: u32, payload: &[u8]) -> Result<Self, Error> {
+        if declared_len as usize != payload.len() {
+            return Err(Error::BadLength);
+        }
+        Self::decode_r620_gsp_init_tlv(payload)
+    }
+
     pub fn decode_r620_gsp_init_tlv(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(8) {
+            return Err(Error::BadLength);
+        }
         let mut out = Self::default();
         let word_count = bytes.len() / 8;
         let mut wi = 0usize;
@@ -1185,6 +1196,13 @@ impl GspStaticConfigInfo {
                 }
                 _ => return Err(Error::BadVersion),
             }
+        }
+        if out.fb_length == 0
+            || out.internal_client == 0
+            || out.internal_device == 0
+            || out.internal_subdevice == 0
+        {
+            return Err(Error::MissingStaticConfig);
         }
         Ok(out)
     }
@@ -1504,6 +1522,37 @@ impl ContinuationAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r620_init_rejects_incomplete_static_configuration() {
+        assert!(GspStaticConfigInfo::decode_r620_gsp_init_tlv(&[]).is_err());
+
+        let complete = [
+            0x0000_0001_2000_1010_u64,
+            0x0000_0002_f000_0000,
+            0x0000_0003_1000_0ff0,
+            0xabcd_0080_c200_0006,
+            0x0000_0000_abcd_2080,
+        ];
+        let mut payload = [0; 41];
+        for (index, word) in complete.into_iter().enumerate() {
+            wr_u64(&mut payload, index * 8, word);
+        }
+        assert!(GspStaticConfigInfo::decode_r620_gsp_init_tlv(&payload).is_err());
+        assert_eq!(
+            GspStaticConfigInfo::decode_r620_gsp_init_reply(48, &payload[..40]),
+            Err(Error::BadLength),
+        );
+        for (offset, length) in [(8, 8), (24, 4), (28, 4), (32, 4)] {
+            let mut missing = payload;
+            missing[offset..offset + length].fill(0);
+            assert_eq!(
+                GspStaticConfigInfo::decode_r620_gsp_init_reply(40, &missing[..40]),
+                Err(Error::MissingStaticConfig),
+            );
+        }
+        assert!(GspStaticConfigInfo::decode_r620_gsp_init_reply(40, &payload[..40]).is_ok());
+    }
 
     #[test]
     fn r620_init_carries_the_windows_driver_metadata_for_the_loaded_firmware() {
