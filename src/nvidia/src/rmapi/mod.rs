@@ -839,12 +839,18 @@ impl RmServer {
                 payload[0..8].copy_from_slice(&cookie.to_le_bytes());
                 Ok(())
             }
-            esc_id::KMD_QUERY_CAPS_69
-            | esc_id::KMD_QUERY_GL_CAPS_A7
-            | esc_id::KMD_QUERY_GL_CAPS_124 => {
+            esc_id::KMD_QUERY_CAPS_69 | esc_id::KMD_QUERY_GL_CAPS_A7 => {
                 if payload.len() < 0x10 {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
+                Ok(())
+            }
+            esc_id::KMD_QUERY_GL_CAPS_124 => {
+                if payload.len() != 0x18 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                // RTX 5070 / 621.40 replaces the complete 24-byte request payload with zeroes.
+                payload.fill(0);
                 Ok(())
             }
             esc_id::KMD_QUERY_GL_FEATURE => {
@@ -983,6 +989,7 @@ impl RmServer {
             | esc_id::KMD_QUERY_FEATURE_MASK
             | esc_id::KMD_GET_DEVICE_CONTEXT_HANDLE
             | esc_id::KMD_QUERY_CAPS_69
+            | esc_id::KMD_QUERY_GL_CAPS_124
             | esc_id::KMD_QUERY_GL_FEATURE
             | esc_id::KMD_QUERY_REBAR_STATE
             | esc_id::KMD_D3D_SET_CTX_PROP
@@ -2077,6 +2084,25 @@ mod tests {
             context_id: 0,
             reserved1: [0; 3],
         }
+    }
+
+    #[test]
+    fn gl_caps_124_clears_the_observed_rtx5070_request_payload() {
+        let mut server = RmServer::new();
+        let mut packet = [0xa5; NVL_ESC_HEADER_BYTES + 0x18];
+        let mut header = make_nvl_hdr(esc_id::KMD_QUERY_GL_CAPS_124, packet.len() as u32);
+        header.client_signature = 0x4e56_474c; // NVGL
+        header.encode(&mut packet[..NVL_ESC_HEADER_BYTES]).unwrap();
+
+        assert_eq!(
+            dispatch_escape_with_gsp(&mut server, None, None, &mut packet),
+            Ok(packet.len())
+        );
+        assert_eq!(&packet[NVL_ESC_HEADER_BYTES..], &[0; 0x18]);
+        assert_eq!(
+            u32::from_le_bytes(packet[0x2c..0x30].try_into().unwrap()),
+            NVL_ESC_STATUS_SUCCESS
+        );
     }
 
     #[test]
