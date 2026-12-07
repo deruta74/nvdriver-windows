@@ -255,6 +255,7 @@ pub struct WddmAdapterContext {
     pub poller_thread: Pvoid,
     pub poller_stop: AtomicU32,
     pub gsp_lock: AtomicU32,
+    last_notified_node_fence: [AtomicU32; 4],
     pub last_completed_fence: [AtomicU32; 8],
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
@@ -1615,6 +1616,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.d3d_q = [PendingD3dSub::zeroed(); 64];
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
+        c.last_notified_node_fence = [const { AtomicU32::new(0) }; 4];
         c.gsp_session = GspRuntimeSession::alloc_uninit();
         c.hw_exec = HwExecManager::alloc_uninit();
         c.adapter = GpuAdapter::new_added();
@@ -1642,7 +1644,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     ctx.dxgk_interface = unsafe { *dxgk_interface };
-    for f in &LAST_NOTIFIED_NODE_FENCE {
+    for f in &ctx.last_notified_node_fence {
         f.store(0, Ordering::Release);
     }
     for f in &ctx.last_completed_fence {
@@ -1992,7 +1994,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     clear_active_adapter_ctx(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
     unsafe { stop_hw_completion_poller(ctx) };
-    for f in &LAST_NOTIFIED_NODE_FENCE {
+    for f in &ctx.last_notified_node_fence {
         f.store(0, Ordering::Release);
     }
     for f in &ctx.last_completed_fence {
@@ -2358,44 +2360,24 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     miniport_device_context: Pvoid,
     p_args: Pvoid,
 ) -> NtStatusRaw {
-    // DXGKARG_RESETENGINE: +0x00 NodeOrdinal, +0x04 EngineOrdinal, +0x08 LastAbortedFenceId
-    if !p_args.is_null() {
-        let w = p_args.cast::<u32>();
-        let node = unsafe { *w.add(0) };
-        let eng = unsafe { *w.add(1) };
-        let mut last_fence = 0u32;
-        if !miniport_device_context.is_null() {
-            let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
-            if !ctx.hw_exec.is_null() {
-                let hw = unsafe { &*ctx.hw_exec };
-                for ch in &hw.channels {
-                    if ch.in_use && ch.node_ordinal == node {
-                        let sub = ch.submitted_fence.load(Ordering::Acquire);
-                        let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
-                        if sem_va != 0 && sub > 0 {
-                            unsafe { core::ptr::write_volatile(sem_va as *mut u32, sub) };
-                        }
-                        ch.notified_fence.fetch_max(sub, Ordering::AcqRel);
-                        if sub > last_fence {
-                            last_fence = sub;
-                        }
-                    }
-                }
-                if (node as usize) < 4 && last_fence > 0 {
-                    LAST_NOTIFIED_NODE_FENCE[node as usize].fetch_max(last_fence, Ordering::AcqRel);
-                }
-            }
-        }
-        unsafe { *w.add(2) = last_fence };
-        klog::record(
-            b"ResetEng",
-            u64::from(node),
-            u64::from(eng),
-            u64::from(last_fence),
-            0,
-        );
+    if miniport_device_context.is_null() || p_args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
     }
-    NtStatus::SUCCESS.raw()
+
+    // DXGKARG_RESETENGINE starts with NodeOrdinal and EngineOrdinal.
+    let ordinals = p_args.cast::<u32>();
+    let node = unsafe { *ordinals };
+    let engine = unsafe { *ordinals.add(1) };
+    // WDDM accepts reset fence outputs only after the hardware queue has been reset.
+    let status = NtStatus::NOT_SUPPORTED.raw();
+    klog::record(
+        b"ResetEng",
+        u64::from(node),
+        u64::from(engine),
+        0,
+        u64::from(status as u32),
+    );
+    status
 }
 
 unsafe extern "system" fn dxgk_ddi_unload() {
@@ -3119,7 +3101,7 @@ unsafe extern "system" fn dxgk_ddi_get_root_page_table_size(
 
 #[repr(C)]
 struct SyncNotifyCtx {
-    dxgk_interface: *const DxgkInterface,
+    adapter: *const WddmAdapterContext,
     data: DxgkArgCbNotifyInterruptData,
 }
 
@@ -3128,18 +3110,19 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         return 0;
     }
     let s = unsafe { &*context.cast::<SyncNotifyCtx>() };
+    let ctx = unsafe { &*s.adapter };
     if s.data.interrupt_type == 1 {
         let node = s.data.node_ordinal as usize;
         let fence = s.data.submission_fence_id;
-        if node < 4 {
-            let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
+        if let Some(last_fence) = ctx.last_notified_node_fence.get(node) {
+            let prev = last_fence.load(Ordering::Acquire);
             if fence <= prev && prev.wrapping_sub(fence) < 0x8000_0000 {
                 return 0;
             }
-            LAST_NOTIFIED_NODE_FENCE[node].store(fence, Ordering::Release);
+            last_fence.store(fence, Ordering::Release);
         }
     }
-    let iface = unsafe { &*s.dxgk_interface };
+    let iface = &ctx.dxgk_interface;
     if let Some(notify) = iface.dxgk_cb_notify_interrupt {
         unsafe { notify(iface.device_handle, &s.data) };
     }
@@ -3151,13 +3134,6 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
 
 /// Safely reports `DXGK_INTERRUPT_DMA_COMPLETED` + queues DPC at device DIRQL via
 /// `DxgkCbSynchronizeExecution`. Must NOT hold `ctx.state_lock`.
-static LAST_NOTIFIED_NODE_FENCE: [AtomicU32; 4] = [
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-];
-
 #[inline(never)]
 unsafe fn notify_dma_completed_sync(
     ctx: &WddmAdapterContext,
@@ -3165,8 +3141,8 @@ unsafe fn notify_dma_completed_sync(
     node_ordinal: u32,
     engine_ordinal: u32,
 ) {
-    if (node_ordinal as usize) < 4 {
-        let prev = LAST_NOTIFIED_NODE_FENCE[node_ordinal as usize].load(Ordering::Acquire);
+    if let Some(last_fence) = ctx.last_notified_node_fence.get(node_ordinal as usize) {
+        let prev = last_fence.load(Ordering::Acquire);
         if fence_id <= prev && prev.wrapping_sub(fence_id) < 0x8000_0000 {
             return;
         }
@@ -3178,7 +3154,7 @@ unsafe fn notify_dma_completed_sync(
         return;
     };
     let mut payload = SyncNotifyCtx {
-        dxgk_interface: &ctx.dxgk_interface,
+        adapter: ctx,
         data: DxgkArgCbNotifyInterruptData {
             interrupt_type: 1, // DXGK_INTERRUPT_DMA_COMPLETED
             _pad0: 0,
@@ -4152,7 +4128,7 @@ unsafe fn notify_dma_preempted_sync(
         return;
     };
     let mut payload = SyncNotifyCtx {
-        dxgk_interface: &ctx.dxgk_interface,
+        adapter: ctx,
         data: DxgkArgCbNotifyInterruptData {
             interrupt_type: 2, // DXGK_INTERRUPT_DMA_PREEMPTED
             _pad0: 0,
@@ -4195,11 +4171,10 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
         u64::from(eng_ord),
         u64::from(arg.flags),
     );
-    let last_done = if (node_ord as usize) < 4 {
-        LAST_NOTIFIED_NODE_FENCE[node_ord as usize].load(Ordering::Acquire)
-    } else {
-        0
-    };
+    let last_done = ctx
+        .last_notified_node_fence
+        .get(node_ord as usize)
+        .map_or(0, |last_fence| last_fence.load(Ordering::Acquire));
     let st = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.wddm_state.preempt_command(fence)
@@ -4231,6 +4206,7 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt(
     .raw()
 }
 
+/// WDDM invokes `DxgkDdiEscape` at `PASSIVE_LEVEL`.
 unsafe extern "system" fn dxgk_ddi_escape(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
@@ -4243,8 +4219,6 @@ unsafe extern "system" fn dxgk_ddi_escape(
         return NtStatus::INVALID_PARAMETER.raw();
     }
 
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     let buf = unsafe {
         core::slice::from_raw_parts_mut(
             esc.private_driver_data.cast::<u8>(),
@@ -4267,18 +4241,18 @@ unsafe extern "system" fn dxgk_ddi_escape(
     } else {
         (0, 0)
     };
-    let res = if !ctx.gsp_session.is_null() {
-        let gsp = unsafe { &mut *ctx.gsp_session };
-        unsafe {
-            gsp.dispatch_escape(
-                &mut ctx.bar0_map,
-                &mut ctx.rm_server,
-                ctx.adapter.identity,
-                buf,
-            )
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+    let res = unsafe {
+        // Dxgkrnl serializes adapter teardown against this DDI. Share the GSP/RM lock
+        // with admin IOCTLs, telemetry and context teardown while the RPC can wait.
+        let _gsp_guard = GspLockGuard::acquire(&(*ctx).gsp_lock);
+        let identity = (*ctx).adapter.identity;
+        let rm_server = &mut (*ctx).rm_server;
+        if let Some(gsp) = (*ctx).gsp_session.as_mut() {
+            gsp.dispatch_escape(&mut (*ctx).bar0_map, rm_server, identity, buf)
+        } else {
+            dispatch_escape(rm_server, identity, buf)
         }
-    } else {
-        dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, buf)
     };
     if let Err(nv_err) = res {
         klog::record(
@@ -4331,12 +4305,6 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     {
         let _guard = unsafe { ctx.state_lock.lock_at_dpc() };
-        if !ctx.gsp_session.is_null() {
-            let gsp = unsafe { &mut *ctx.gsp_session };
-            if gsp.ready {
-                let _ = gsp.msgq_used(&ctx.bar0_map);
-            }
-        }
         ctx.wddm_state.record_dpc_completed();
     }
     if let Some(notify_dpc) = ctx.dxgk_interface.dxgk_cb_notify_dpc {
@@ -4350,26 +4318,11 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    klog::record(b"TdrRst", 0, 0, 0, 0);
-    if !ctx.hw_exec.is_null() {
-        let hw = unsafe { &*ctx.hw_exec };
-        for ch in hw.channels.iter() {
-            let sub = ch.submitted_fence.load(Ordering::Acquire);
-            let done = ch.notified_fence.load(Ordering::Acquire);
-            if sub > done {
-                let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
-                if sem_va != 0 {
-                    unsafe { core::ptr::write_volatile(sem_va as *mut u32, sub) };
-                }
-                ch.notified_fence.store(sub, Ordering::Release);
-                let eng = ch.engine_ordinal.load(Ordering::Acquire);
-                unsafe { notify_dma_completed_sync(ctx, sub, ch.node_ordinal, eng) };
-            }
-        }
-    }
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()
+    // WDDM requires a successful reset to guarantee that the GPU is no longer accessing memory.
+    // Until an adapter-wide hardware reset is implemented, leave completion state intact.
+    let status = NtStatus::NOT_SUPPORTED.raw();
+    klog::record(b"TdrRst", 0, 0, 0, u64::from(status as u32));
+    status
 }
 
 unsafe extern "system" fn dxgk_ddi_restart_from_timeout(
