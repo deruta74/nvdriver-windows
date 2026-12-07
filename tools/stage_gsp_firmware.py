@@ -3,7 +3,7 @@
 
 Reads the locally installed stock NVIDIA DriverStore package on the host machine
 (`C:\\Windows\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_*\\`) and writes
-three runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
+the following runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
 
   1. `gsp_ga10x.bin`        - Direct copy of the DriverStore GSP-RM ELF64 image.
   2. `fmc_gb202.bin`        - Clean ELF32 container (`image`, `hash`, `publickey`, `signature`)
@@ -12,6 +12,7 @@ three runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
   3. `bootloader_gb202.bin` - `nvfw_bin_hdr` + `RM_RISCV_UCODE_DESC` + RISC-V bootloader image
                               extracted from the local `nvlddmkm.sys` GB202 PROD bootloader
                               `BINDATA_ARCHIVE`.
+  4. `ucodes_ga10x.bin`     - Direct copy of the secondary microcode archive, when present.
 
 NEVER commits or writes proprietary firmware into the repository tree.
 """
@@ -291,12 +292,19 @@ def main() -> int:
 
     store_dir = locate_driver_store(args.driver_store)
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     gsp_src = store_dir / "gsp_ga10x.bin"
     sys_src = store_dir / "nvlddmkm.sys"
     if not gsp_src.is_file() or not sys_src.is_file():
         raise FileNotFoundError(f"Missing gsp_ga10x.bin or nvlddmkm.sys in {store_dir}")
+    ucodes_src = store_dir / "ucodes_ga10x.bin"
+    ucodes_dst = out_dir / ucodes_src.name
+    has_ucodes = ucodes_src.is_file()
+    if not has_ucodes and ucodes_dst.exists():
+        ap.error(
+            f"{store_dir} has no {ucodes_src.name}, but {ucodes_dst} already exists. "
+            "Use a fresh --out-dir to avoid mixing firmware packages."
+        )
 
     print(f"Source DriverStore: {store_dir}")
     pe = PeImage(sys_src.read_bytes())
@@ -318,11 +326,19 @@ def main() -> int:
     fmc_dst = out_dir / "fmc_gb202.bin"
     bl_dst = out_dir / "bootloader_gb202.bin"
 
+    out_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(gsp_src, gsp_dst)
     fmc_dst.write_bytes(fmc_elf)
     bl_dst.write_bytes(bl_nvfw)
 
-    for p in (gsp_dst, fmc_dst, bl_dst):
+    staged = [gsp_dst, fmc_dst, bl_dst]
+    if has_ucodes:
+        shutil.copy2(ucodes_src, ucodes_dst)
+        staged.append(ucodes_dst)
+    else:
+        print(f"Optional {ucodes_src.name} is absent from {store_dir}", file=sys.stderr)
+
+    for p in staged:
         raw = p.read_bytes()
         print(f"Staged {p} ({len(raw)} bytes, SHA-256: {hashlib.sha256(raw).hexdigest()})")
     return 0

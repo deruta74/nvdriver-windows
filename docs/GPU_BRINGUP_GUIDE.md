@@ -79,6 +79,16 @@ Get-AuthenticodeSignature target\package\nvdriver_wddm.sys, target\package\nvdri
 
 Also note your stock NVIDIA OEM INF (e.g., `oem68.inf` via `Get-PnpDeviceProperty -KeyName DEVPKEY_Device_DriverInfPath`) so you can roll back cleanly if needed.
 
+For Blackwell GSP bring-up, pass the exact local NVIDIA package directory to
+[`tools/stage_gsp_firmware.py`](../tools/stage_gsp_firmware.py) with `--driver-store`.
+The script stages `gsp_ga10x.bin`, the FMC and bootloader images, and the
+secondary microcode archive `ucodes_ga10x.bin` when the package contains it.
+Use a fresh `--out-dir` when collecting firmware from a different package.
+Record the reported SHA-256 hashes alongside the stock driver version in your
+bring-up notes. At runtime, `GspUcOk` confirms that the driver staged the
+secondary archive for GSP initialization, and `GspUcNo` indicates that the
+driver could not read it from the Windows `System32\drivers` directory.
+
 ---
 
 ## 3. Capturing Actionable Bring-Up Reports
