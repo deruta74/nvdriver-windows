@@ -26,6 +26,7 @@ import os
 import shutil
 import struct
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -327,13 +328,19 @@ def main() -> int:
     bl_dst = out_dir / "bootloader_gb202.bin"
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    if has_ucodes:
+        # Leave the existing firmware untouched if the archive cannot be replaced.
+        with tempfile.TemporaryDirectory(dir=out_dir) as temporary_dir:
+            temporary_ucodes = Path(temporary_dir) / ucodes_src.name
+            shutil.copyfile(ucodes_src, temporary_ucodes)
+            temporary_ucodes.replace(ucodes_dst)
+
     shutil.copy2(gsp_src, gsp_dst)
     fmc_dst.write_bytes(fmc_elf)
     bl_dst.write_bytes(bl_nvfw)
 
     staged = [gsp_dst, fmc_dst, bl_dst]
     if has_ucodes:
-        shutil.copy2(ucodes_src, ucodes_dst)
         staged.append(ucodes_dst)
     else:
         print(f"Optional {ucodes_src.name} is absent from {store_dir}", file=sys.stderr)
