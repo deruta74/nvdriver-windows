@@ -1834,6 +1834,12 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                 let flr_st = unsafe { try_function_level_reset(ctx.physical_device_object) };
                 if flr_st == crate::nt::STATUS_PENDING {
                     klog::record(b"FlrPend", u64::from(flr_st as u32), 1, 0, 0);
+                } else if flr_st != NtStatus::SUCCESS.raw() {
+                    // An unsuccessful or timed-out reset cannot make retained GSP DMA safe to free.
+                    klog::record(b"GspNoRst", u64::from(flr_st as u32), 0, 0, 0);
+                    if let Some(remapped) = unsafe { MappedBar0::map(bar0) } {
+                        ctx.bar0_map = remapped;
+                    }
                 } else {
                     let wait_250ms: i64 = -2_500_000;
                     let wait_50ms: i64 = -500_000;
