@@ -39,7 +39,7 @@ use nv_win_core::gpu::gsp_rpc::{
     RPC_HEADER_BYTES,
 };
 use nv_win_core::gpu::gsp_sequencer::{self, SequencerHost, REG_SAVE_AREA_LEN};
-use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
+use nv_win_core::gpu::{MmioAccess, PciConfigIdentity, ProbedIdentity};
 use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
 
 /// Per-queue shared memory size (`256 KiB` = 1 header page + 63 ring pages of 4 KiB).
@@ -53,6 +53,21 @@ const IMAGE_RUN_BYTES: usize = 0x10_0000;
 const SCRATCH_BYTES: usize = 16 * MSG_PAGE_BYTES;
 /// `NV_USABLE_FB_SIZE_IN_MB` register (`kmemsysReadUsableFbSize_GA102`).
 const NV_USABLE_FB_SIZE_IN_MB: u32 = 0x0011_83a4;
+
+#[derive(Clone, Copy)]
+pub enum GspStartError {
+    PciIdentityUnavailable,
+    Boot(NvStatus),
+}
+
+impl GspStartError {
+    pub fn status(self) -> NvStatus {
+        match self {
+            Self::PciIdentityUnavailable => NvStatus::INVALID_DATA,
+            Self::Boot(status) => status,
+        }
+    }
+}
 
 /// IRQL-safe microsecond delay: uses `ntoskrnl.exe!KeDelayExecutionThread` at `PASSIVE_LEVEL`
 /// and a bounded timestamp spin-wait at `>= DISPATCH_LEVEL`.
@@ -830,14 +845,13 @@ impl GspRuntimeSession {
         bar1_info: PciResourceBar,
         bar2_info: PciResourceBar,
         pci_bus: u32,
-    ) -> Result<(), NvStatus> {
+    ) -> Result<(), GspStartError> {
         self.release_dma();
 
         // Pre-flight WPR2 guard (`kgspIsWpr2Up_GH100`, `621.01` `0x140955850`): if WPR2 is
         // already locked from an abnormal prior shutdown, FSP will refuse a second CoT.
-        let usable_fb_mb = bar0.read32(NV_USABLE_FB_SIZE_IN_MB);
         if identity.gsp_firmware.is_none() || identity.arch_family != ArchFamily::Blackwell2 {
-            return Err(NvStatus::NOT_SUPPORTED);
+            return Err(GspStartError::Boot(NvStatus::NOT_SUPPORTED));
         }
         if is_wpr2_up(bar0) {
             klog::record(
@@ -847,9 +861,30 @@ impl GspRuntimeSession {
                 u64::from(bar0.read32(NV_PGSP_RISCV_CPUCTL)),
                 u64::from(bar0.read32(NV_PGSP_FALCON_HWCFG2)),
             );
-            return Err(NvStatus::STATE_IN_USE);
+            return Err(GspStartError::Boot(NvStatus::STATE_IN_USE));
         }
+        let pci_config =
+            PciConfigIdentity::read(bar0).ok_or(GspStartError::PciIdentityUnavailable)?;
+        unsafe {
+            self.start_validated_gpu(
+                bar0, identity, bar0_info, bar1_info, bar2_info, pci_bus, pci_config,
+            )
+        }
+        .map_err(GspStartError::Boot)
+    }
 
+    #[inline(never)]
+    unsafe fn start_validated_gpu(
+        &mut self,
+        bar0: &mut MappedBar0,
+        identity: ProbedIdentity,
+        bar0_info: PciResourceBar,
+        bar1_info: PciResourceBar,
+        bar2_info: PciResourceBar,
+        pci_bus: u32,
+        pci_config: PciConfigIdentity,
+    ) -> Result<(), NvStatus> {
+        let usable_fb_mb = bar0.read32(NV_USABLE_FB_SIZE_IN_MB);
         // Consumer/workstation `GB202` (`ArchFamily::Blackwell2`) does not run Hopper/Blackwell1
         // hardware Confidential Compute mode; select `.fwsignature_gb20x` (non-CC).
         let _ = bar0.read32(NV_PFB_PRI_MMU_CC_CTL);
@@ -1029,7 +1064,7 @@ impl GspRuntimeSession {
         };
 
         // 9. Pre-queue R620 `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`) into `shm` `cmdq`.
-        self.queue_boot_sysinfo_and_registry(bar0, bar0_info, bar1_info, bar2_info, pci_bus)?;
+        self.queue_boot_sysinfo_and_registry(pci_config, bar0_info, bar1_info, bar2_info, pci_bus)?;
 
         // 10-14. Execute FSP CoT -> GSP release -> BCR done -> GSP_INIT_DONE -> STATIC_INFO -> POST_OBJGPU.
         let res = self.execute_fsp_and_gsp_handshake(bar0, &fmc, fmc_addr, fmc_args_addr);
@@ -1297,32 +1332,18 @@ impl GspRuntimeSession {
     #[inline(never)]
     fn queue_boot_sysinfo_and_registry(
         &mut self,
-        bar0: &MappedBar0,
+        pci_config: PciConfigIdentity,
         bar0_info: PciResourceBar,
         bar1_info: PciResourceBar,
         bar2_info: PciResourceBar,
         pci_bus: u32,
     ) -> Result<(), NvStatus> {
-        // Probe BAR0 PCI config mirror (`NV_EP_PCFGM_BASE`): Hopper/Blackwell (`GB202`) uses
-        // `0x0009_2000` (`621.01` `0x1409b5880`); legacy pre-Hopper uses `0x0008_8000` (`0x140616780`).
-        // On GB202 `0x8802c` PRI-faults (`0xbadf1100`) while `0x92000..0x92fff` mirrors full 4 KiB
-        // PCIe config space, so prefer `0x0009_2000` whenever it carries vendor ID `0x10de`.
-        let pcfg_92 = bar0.read32(0x0009_2000);
-        let pcfg_92_sub = bar0.read32(0x0009_202c);
-        let pcfg_88 = bar0.read32(0x0008_8000);
-        let pci_cfg_base = if (pcfg_92 & 0xffff) == 0x10de {
-            0x0009_2000
-        } else if (pcfg_88 & 0xffff) == 0x10de {
-            0x0008_8000
-        } else {
-            0x0009_2000
-        };
         klog::record(
             b"GspPcfg",
-            u64::from(pcfg_92),
-            u64::from(pcfg_92_sub),
-            u64::from(pcfg_88),
-            u64::from(pci_cfg_base),
+            u64::from(pci_config.vendor_device),
+            u64::from(pci_config.subsystem),
+            u64::from(pci_config.revision),
+            u64::from(pci_config.mirror_base),
         );
         self.rpc_seq = 0;
         let sys_info = GspSystemInfo {
@@ -1332,11 +1353,11 @@ impl GspRuntimeSession {
             gpu_phys_io_addr: 0,
             nv_domain_bus_device_func: u64::from((pci_bus & 0xff) << 8),
             max_user_va: 0x0000_7fff_ffff_0000,
-            pci_config_mirror_base: pci_cfg_base,
+            pci_config_mirror_base: pci_config.mirror_base,
             pci_config_mirror_size: 0x1000,
-            pci_vendor_device_id: (0x2b85 << 16) | 0x10de,
-            pci_sub_id: (0x1761 << 16) | 0x19da,
-            pci_rev_id: 0xa1,
+            pci_vendor_device_id: pci_config.vendor_device,
+            pci_sub_id: pci_config.subsystem,
+            pci_rev_id: u32::from(pci_config.revision),
             cl_pdb_properties: 1,
             behind_bridge: true,
             flr_supported: true,
