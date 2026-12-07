@@ -483,6 +483,8 @@ unsafe extern "system" {
     ) -> NtStatusRaw;
 
     pub fn ZwClose(handle: Handle) -> NtStatusRaw;
+    pub fn ZwWaitForSingleObject(handle: Handle, alertable: u8, timeout: *const i64)
+        -> NtStatusRaw;
 
     pub fn PsCreateSystemThread(
         thread_handle: *mut Handle,

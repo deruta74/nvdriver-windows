@@ -423,7 +423,10 @@ impl RmServer {
             // returning NOT_SUPPORTED here triggers NVML's live GSP-RM thermal RPC fallback.
             req.status = NvStatus::NOT_SUPPORTED.0;
         } else {
-            req.status = NvStatus::OK.0;
+            // Do not claim OK without mapping a valid user-mode VA into `p_linear_address`,
+            // otherwise UMDs (e.g. `nvoglv64.dll` HOPPER_USERMODE_A PTIMER) dereference garbage.
+            req.linear_address = 0;
+            req.status = NvStatus::NOT_SUPPORTED.0;
         }
         req.encode(payload)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -836,7 +839,9 @@ impl RmServer {
                 payload[0..8].copy_from_slice(&cookie.to_le_bytes());
                 Ok(())
             }
-            esc_id::KMD_QUERY_CAPS_69 => {
+            esc_id::KMD_QUERY_CAPS_69
+            | esc_id::KMD_QUERY_GL_CAPS_A7
+            | esc_id::KMD_QUERY_GL_CAPS_124 => {
                 if payload.len() < 0x10 {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
@@ -961,7 +966,7 @@ impl RmServer {
                 if payload.len() < 12 {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
-                if hdr.client_signature == 0x4E56_4458 {
+                if hdr.client_signature == 0x4E56_4458 || hdr.client_signature == 0x4E56_474C {
                     // `nvwgf2umx` ("NVDX") uses `0x0100_0077` to map USERMODE PTIMER MMIO
                     // at `buf+0x34..0x3c` (`payload[4..12]`); returning NULL triggers its clean
                     // fallback in `ExecuteCommandLists`.
@@ -1239,9 +1244,11 @@ fn fill_umdriver_private_for_adapter(
     out[UMDRIVERPRIVATE_OFF_STATUS..UMDRIVERPRIVATE_OFF_STATUS + 4]
         .copy_from_slice(&1u32.to_le_bytes());
 
-    let chip_or_adapter = identity.map_or(adapter_id, |id| id.boot_id.chip_id);
+    // `+0x001C` is the 0-based WDDM GPU adapter index (`0..31`), used directly by
+    // `nvoglv64.dll` (`DrvPresentBuffers+0xaf50`) to index its 32-entry adapter table.
+    let gpu_instance = adapter_id.saturating_sub(1).min(31);
     out[UMDRIVERPRIVATE_OFF_ADAPTER_ID..UMDRIVERPRIVATE_OFF_ADAPTER_ID + 4]
-        .copy_from_slice(&chip_or_adapter.to_le_bytes());
+        .copy_from_slice(&gpu_instance.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4].copy_from_slice(
@@ -1257,6 +1264,8 @@ fn fill_umdriver_private_for_adapter(
         .copy_from_slice(&arch_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_ARCH_ID + 4..UMDRIVERPRIVATE_OFF_ARCH_ID + 8]
         .copy_from_slice(&impl_id.to_le_bytes());
+    out[UMDRIVERPRIVATE_OFF_ARCH_ID + 8..UMDRIVERPRIVATE_OFF_ARCH_ID + 12]
+        .copy_from_slice(&rev_id.to_le_bytes());
 
     if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {
         let pci_bus = (gpu_id >> 8) & 0xff;
@@ -1363,7 +1372,7 @@ fn fill_umdriver_private_for_adapter(
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, 0x7000),
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 0x9000),
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 0x9001),
-            _ => (0x0a04, 0x9003),
+            _ => (0x0a04, 0x9004),
         };
         let (sm_count, warps_per_sm): (u32, u32) = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => (80, 64),
@@ -1522,8 +1531,9 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     // +0x038: MaxQueuedFlipOnVSync = 1, +0x03c: FlipCaps (FlipOnVSyncMmIo bit 1 = 0x2)
     out[0x038..0x03C].copy_from_slice(&1u32.to_le_bytes());
     out[0x03C..0x040].copy_from_slice(&0x2u32.to_le_bytes());
-    // +0x040: SchedulingCaps (MultiEngineAware|PreemptionAware|NoDmaPatching|CancelCommandAware = 0x1d)
-    out[0x040..0x044].copy_from_slice(&0x1du32.to_le_bytes());
+    // +0x040: SchedulingCaps. HwQueuePacketCap (bits 7–10) allows one DMA packet per node.
+    let scheduling_caps = 0x1du32 | (1 << 7);
+    out[0x040..0x044].copy_from_slice(&scheduling_caps.to_le_bytes());
     // +0x044: MemoryManagementCaps (DedicatedPagingEngine bit 1 | VirtualAddressingSupported bit 5 | GpuMmuSupported bit 6 = 0x62)
     out[0x044..0x048].copy_from_slice(&0x0000_0062u32.to_le_bytes());
     // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
@@ -2045,10 +2055,7 @@ mod tests {
         out[0x0c..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
 
         fill_umdriver_private(Some(id), 1, 0x0100, &mut out).unwrap();
-        assert_eq!(
-            u32::from_le_bytes(out[0x1c..0x20].try_into().unwrap()),
-            0x1b2
-        );
+        assert_eq!(u32::from_le_bytes(out[0x1c..0x20].try_into().unwrap()), 0);
         assert_eq!(
             u32::from_le_bytes(out[0x3df8..0x3dfc].try_into().unwrap()),
             1
@@ -2839,7 +2846,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(r620_buf[0x1c..0x20].try_into().unwrap()),
-            0x1b2
+            0
         );
 
         // 2. R580 (582.78) 0xC115 handshake on GV100
@@ -2853,7 +2860,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(r580_buf[0x1c..0x20].try_into().unwrap()),
-            0x140
+            0
         );
 
         // 3. QueryAdapterInfo GpuMmuCaps (exact WDK 0x18B 4-level 47-bit for GB202) + PageTableLevelDesc + DriverCaps + Segment4 + NodeMetadata
@@ -2908,6 +2915,16 @@ mod tests {
         assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
         fill_node_metadata(3, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 7); // Compute
+    }
+
+    #[test]
+    fn driver_caps_limit_hardware_queue_to_one_packet_per_node() {
+        let mut caps = [0u8; 0x250];
+        fill_driver_caps_baseline(&mut caps).unwrap();
+
+        let scheduling = u32::from_le_bytes(caps[0x040..0x044].try_into().unwrap());
+        assert_eq!((scheduling >> 7) & 0x0f, 1);
+        assert_eq!(scheduling & !(0x0f << 7), 0x1d);
     }
 
     #[test]

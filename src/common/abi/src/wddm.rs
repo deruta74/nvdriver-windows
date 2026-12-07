@@ -203,6 +203,8 @@ pub mod esc_id {
     pub const KMD_GET_DEVICE_CONTEXT_HANDLE: u32 = 0x0100_0057;
     /// KMD Vulkan/OpenGL adapter capability query (`0x40` bytes, `nvoglv64.dll`).
     pub const KMD_QUERY_CAPS_69: u32 = 0x0100_0069;
+    pub const KMD_QUERY_GL_CAPS_A7: u32 = 0x0100_00a7;
+    pub const KMD_QUERY_GL_CAPS_124: u32 = 0x0100_0124;
     /// KMD OpenGL/Vulkan feature flag query (`0xa8` bytes, `"NVGL"`, `nvoglv64.dll` `0x180a6a8c3`).
     pub const KMD_QUERY_GL_FEATURE: u32 = 0x0100_0107;
     /// KMD registry / feature dword query (`0x3c` bytes, `nvcuda64.dll` `0x1804c11b3`).

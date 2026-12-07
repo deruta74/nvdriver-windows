@@ -68,7 +68,6 @@ if ($StageHostUmdData) {
 }
 
 Write-Host "Staged clean-room package in $OutDir"
-Get-FileHash (Join-Path $OutDir "nvdriver_wddm.sys") -Algorithm SHA256 | Format-List
 
 $Inf2Cat = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "inf2cat.exe" -ErrorAction SilentlyContinue |
     Select-Object -First 1 -ExpandProperty FullName
@@ -76,17 +75,12 @@ $SignTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse 
     Where-Object { $_.FullName -match "x64" } |
     Select-Object -First 1 -ExpandProperty FullName
 
-if ($Inf2Cat) {
-    Write-Host "Running inf2cat: $Inf2Cat"
-    & $Inf2Cat /driver:$OutDir /os:10_VB_X64 /verbose
-    if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)" }
-} else {
-    Write-Warning "WDK inf2cat.exe not found (install WDK 10.0.26100.0 to generate nvdriver_wddm.cat)."
-}
-
 if ($Sign) {
     if (-not $SignTool) {
         throw "signtool.exe not found under Windows Kits."
+    }
+    if (-not $Inf2Cat) {
+        throw "inf2cat.exe not found; a signed driver package needs a catalog."
     }
     $StorePath = "Cert:\LocalMachine\My"
     $SignStoreArg = "/sm"
@@ -97,12 +91,26 @@ if ($Sign) {
     }
     $CerPath = Join-Path $OutDir "nvdriver_wddm_test.cer"
     Export-Certificate -Cert $Cert -FilePath $CerPath -Force | Out-Null
-    $Targets = @((Join-Path $OutDir "nvdriver_wddm.sys"))
-    $CatPath = Join-Path $OutDir "nvdriver_wddm.cat"
-    if (Test-Path $CatPath) { $Targets += $CatPath }
-    foreach ($t in $Targets) {
-        Write-Host "Test-signing $t"
-        & $SignTool sign /v /fd SHA256 $SignStoreArg /s My /sha1 $Cert.Thumbprint $t
-        if ($LASTEXITCODE -ne 0) { throw "signtool failed on $t ($LASTEXITCODE)" }
-    }
+    # Inf2Cat hashes the final SYS bytes, including its embedded signature.
+    Write-Host "Test-signing $OutDir\nvdriver_wddm.sys"
+    & $SignTool sign /v /fd SHA256 $SignStoreArg /s My /sha1 $Cert.Thumbprint (Join-Path $OutDir "nvdriver_wddm.sys")
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed on nvdriver_wddm.sys ($LASTEXITCODE)" }
 }
+
+if ($Inf2Cat) {
+    Write-Host "Running inf2cat: $Inf2Cat"
+    & $Inf2Cat /driver:$OutDir /os:10_VB_X64 /verbose
+    if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)" }
+} else {
+    Write-Warning "WDK inf2cat.exe not found (install WDK 10.0.26100.0 to generate nvdriver_wddm.cat)."
+}
+
+if ($Sign) {
+    $CatPath = Join-Path $OutDir "nvdriver_wddm.cat"
+    if (-not (Test-Path $CatPath)) { throw "inf2cat did not create $CatPath" }
+    Write-Host "Test-signing $CatPath"
+    & $SignTool sign /v /fd SHA256 $SignStoreArg /s My /sha1 $Cert.Thumbprint $CatPath
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed on $CatPath ($LASTEXITCODE)" }
+}
+
+Get-FileHash (Join-Path $OutDir "nvdriver_wddm.sys") -Algorithm SHA256 | Format-List

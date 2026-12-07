@@ -13,9 +13,9 @@ use crate::klog::{self, IOCTL_NV_ADMIN_CLEAR_KLOG, IOCTL_NV_ADMIN_READ_KLOG};
 use crate::nt::{
     copy_from_user, copy_to_user, DeviceObject, DriverDispatchFn, DriverObject, ExAllocatePool2,
     ExFreePoolWithTag, IoCreateDevice, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink,
-    IofCompleteRequest, Irp, NtStatusRaw, RtlInitUnicodeString, UnicodeString,
-    DO_DEVICE_INITIALIZING, IO_NO_INCREMENT, IRP_MJ_CLOSE, IRP_MJ_COUNT, IRP_MJ_CREATE,
-    IRP_MJ_DEVICE_CONTROL, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
+    IofCompleteRequest, Irp, KeDelayExecutionThread, KeQueryUnbiasedInterruptTime, NtStatusRaw,
+    RtlInitUnicodeString, UnicodeString, DO_DEVICE_INITIALIZING, IO_NO_INCREMENT, IRP_MJ_CLOSE,
+    IRP_MJ_COUNT, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 use crate::sync::SpinLock;
 use core::mem::size_of;
@@ -38,22 +38,88 @@ static ADMIN_USE_FALLBACK_NAME: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static ACTIVE_ADAPTER_CTX: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_LOCK: SpinLock = SpinLock::uninit();
+static ACTIVE_ADAPTER_LOCK: SpinLock = SpinLock::uninit();
 static SAVED_DXGK_MAJOR: [AtomicUsize; IRP_MJ_COUNT] =
     [const { AtomicUsize::new(0) }; IRP_MJ_COUNT];
 
 /// Publishes the active started `WddmAdapterContext` so `\\.\NvAdminDevice` reports live silicon identity.
 pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+    let _guard = unsafe { ACTIVE_ADAPTER_LOCK.lock_raise_to_dpc() };
     ACTIVE_ADAPTER_CTX.store(ctx, Ordering::Release);
 }
 
 /// Clears the active `WddmAdapterContext` if it matches `ctx` (called during `StopDevice`/`RemoveDevice`).
 pub fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+    let _guard = unsafe { ACTIVE_ADAPTER_LOCK.lock_raise_to_dpc() };
     let _ = ACTIVE_ADAPTER_CTX.compare_exchange(
         ctx,
         core::ptr::null_mut(),
         Ordering::AcqRel,
         Ordering::Acquire,
     );
+}
+
+/// A lease is taken under the same lock as pointer unpublish. StopDevice
+/// waits for all leases before freeing the adapter or its GSP session.
+struct ActiveAdapterLease {
+    ctx: *mut WddmAdapterContext,
+}
+
+impl ActiveAdapterLease {
+    fn acquire() -> Option<Self> {
+        let _guard = unsafe { ACTIVE_ADAPTER_LOCK.lock_raise_to_dpc() };
+        let ctx = ACTIVE_ADAPTER_CTX.load(Ordering::Acquire);
+        if ctx.is_null() {
+            return None;
+        }
+        unsafe { (*ctx).admin_users.fetch_add(1, Ordering::AcqRel) };
+        Some(Self { ctx })
+    }
+
+    fn as_ptr(&self) -> *mut WddmAdapterContext {
+        self.ctx
+    }
+}
+
+impl Drop for ActiveAdapterLease {
+    fn drop(&mut self) {
+        unsafe { (*self.ctx).admin_users.fetch_sub(1, Ordering::AcqRel) };
+    }
+}
+
+/// Prevent new admin leases and wait a bounded time for existing NvAdminDevice
+/// IRPs to finish before PnP tears down GSP, BAR mappings, or the adapter.
+pub fn begin_admin_stop(ctx: *mut WddmAdapterContext) -> bool {
+    if ctx.is_null() {
+        return true;
+    }
+    clear_active_adapter_ctx(ctx);
+    let deadline = unsafe { KeQueryUnbiasedInterruptTime() / 10 }.saturating_add(10_000_000);
+    while unsafe { (*ctx).admin_users.load(Ordering::Acquire) } != 0 {
+        if unsafe { KeQueryUnbiasedInterruptTime() / 10 } >= deadline {
+            klog::record(
+                b"AdminDrain",
+                u64::from(unsafe { (*ctx).admin_users.load(Ordering::Acquire) }),
+                0,
+                0,
+                0,
+            );
+            return false;
+        }
+        let interval: i64 = -10_000;
+        unsafe { KeDelayExecutionThread(0, 0, &interval) };
+    }
+    true
+}
+
+fn admin_product_name(ctx_ptr: *mut WddmAdapterContext) -> &'static [u8] {
+    let device_id = if ctx_ptr.is_null() {
+        0
+    } else {
+        unsafe { (*ctx_ptr).adapter.pci_device_id }
+    };
+    nv_win_core::hardware::admit_pci_device(0x10de, device_id)
+        .map_or(b"NVIDIA GPU".as_slice(), |product| product.name.as_bytes())
 }
 
 // UTF-16LE "\Device\NvAdminDevice"
@@ -298,7 +364,7 @@ unsafe fn handle_admin_rm_control_nvos54(
     let rm_st = if !ctx_ptr.is_null() {
         let ctx = unsafe { &mut *ctx_ptr };
         let identity = ctx.adapter.identity;
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _gsp_guard = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
         if !bus_v2_raw.is_null() && !ctx.gsp_session.is_null() {
             let vslice =
                 unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
@@ -308,7 +374,7 @@ unsafe fn handle_admin_rm_control_nvos54(
                 Err(_) => NvStatus::NOT_SUPPORTED,
             }
         } else {
-            // When live RTX 5090 GSP-RM is online, prefer live silicon GSP-RM for all flat
+            // When live Blackwell GSP-RM is online, prefer live silicon GSP-RM for all flat
             // `NV0080`/`NV2080` telemetry & hardware controls while preserving CPU-local controls
             // (`0x2080_0406` timer correlation, `0x2080_0142` GPU ID, `0x2080_014a` RUSD probe)
             // and explicit `nvdriver` unlock controls (`0x0080_0289` virtualization mode).
@@ -353,12 +419,12 @@ unsafe fn handle_admin_rm_control_nvos54(
             }
         }
     } else {
+        let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
         let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
         if srv_ptr.is_null() {
             NvStatus::INVALID_CLIENT
         } else {
             let srv = unsafe { &mut *srv_ptr };
-            let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
             srv.dispatch_control_params(None, req.h_client, req.h_object, req.cmd, params_slice)
         }
     };
@@ -394,7 +460,11 @@ unsafe fn handle_admin_rm_control_nvos54(
             } else if req.cmd == 0x0000_0202 && psize >= 0x28 {
                 let p_name = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
                 if p_name != 0 {
-                    let _ = unsafe { copy_to_user(p_name, b"NVIDIA GeForce RTX 5090\0") };
+                    let name = admin_product_name(ctx_ptr);
+                    let len = name.len().min(63);
+                    let mut nul_name = [0u8; 64];
+                    nul_name[..len].copy_from_slice(&name[..len]);
+                    let _ = unsafe { copy_to_user(p_name, &nul_name[..len + 1]) };
                 }
             }
             let _ = unsafe { copy_to_user(req.params, slice) };
@@ -453,7 +523,10 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
 
     let buf = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), buf_len) };
-    let ctx_ptr = ACTIVE_ADAPTER_CTX.load(Ordering::Acquire);
+    let active_lease = ActiveAdapterLease::acquire();
+    let ctx_ptr = active_lease
+        .as_ref()
+        .map_or(core::ptr::null_mut(), |lease| lease.as_ptr());
     let (esc_id, esc_sub) = if ioctl == IOCTL_NV_ADMIN_ESCAPE && buf.len() >= 0x3c {
         // NvAdminIoctlHeader is 12 bytes (0x00..0x0c); NvlEscapeHeader starts at +0x0c:
         // +0x0c: sig, +0x10: ver, +0x14: size, +0x18: client_sig, +0x1c: escape_id, +0x3c: payload
@@ -476,19 +549,20 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     } else if !ctx_ptr.is_null() {
         let ctx = unsafe { &mut *ctx_ptr };
         let identity = ctx.adapter.identity;
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _gsp_guard = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             ctx.rm_server.dispatch_admin_enum_adapters(buf)
         } else {
             ctx.rm_server.dispatch_admin_ioctl(identity, buf)
         }
     } else {
+        let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
         let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
         if srv_ptr.is_null() {
+            drop(_guard);
             return unsafe { complete_irp(irp, NtStatus::NO_SUCH_DEVICE, 0) };
         }
         let srv = unsafe { &mut *srv_ptr };
-        let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             srv.dispatch_admin_enum_adapters(buf)
         } else {
@@ -515,6 +589,8 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             let _ = unsafe { copy_to_user(p_alloc, &h_new.to_le_bytes()) };
         }
     }
+
+    drop(active_lease);
 
     if let Err(nv_err) = res {
         klog::record(
@@ -574,6 +650,7 @@ pub unsafe fn hook_major_functions(driver_object: *mut DriverObject) -> NtStatus
         return NtStatus::INVALID_PARAMETER;
     }
     unsafe { ADMIN_LOCK.init() };
+    unsafe { ACTIVE_ADAPTER_LOCK.init() };
     ADMIN_DRIVER_OBJ.store(driver_object, Ordering::Release);
 
     // Save dxgkrnl's MajorFunction pointers and install our DeviceType multiplexer.
@@ -691,7 +768,10 @@ pub unsafe fn destroy_admin_device() {
             IoDeleteDevice(dev_obj);
         }
     }
-    let srv_ptr = ADMIN_RM_SERVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    let srv_ptr = {
+        let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
+        ADMIN_RM_SERVER.swap(core::ptr::null_mut(), Ordering::AcqRel)
+    };
     if !srv_ptr.is_null() {
         unsafe { ExFreePoolWithTag(srv_ptr.cast(), NVWIN_POOL_TAG) };
     }

@@ -404,6 +404,14 @@ impl WddmState {
         NvStatus::OBJECT_NOT_FOUND
     }
 
+    /// The poller checks this while holding the adapter state lock before
+    /// creating or reusing a hardware channel for an accepted packet.
+    pub fn context_is_live(&self, context_handle: u32) -> bool {
+        self.contexts
+            .iter()
+            .any(|c| c.in_use && c.handle == context_handle)
+    }
+
     #[inline(never)]
     pub fn record_paging_op(&mut self) {
         self.paging_ops_built = self.paging_ops_built.saturating_add(1);
@@ -428,14 +436,12 @@ impl WddmState {
         } else {
             self.commands_submitted = self.commands_submitted.saturating_add(1);
         }
-        self.last_completed_fence = fence_id;
         NvStatus::OK
     }
 
     #[inline(never)]
-    pub fn preempt_command(&mut self, preempt_fence_id: u32) -> NvStatus {
+    pub fn preempt_command(&mut self, _preempt_fence_id: u32) -> NvStatus {
         self.preemptions = self.preemptions.saturating_add(1);
-        self.last_completed_fence = preempt_fence_id;
         NvStatus::OK
     }
 
@@ -751,6 +757,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preemption_request_preserves_last_completed_fence() {
+        let mut st = WddmState::new();
+        st.last_completed_fence = 43;
+
+        assert_eq!(st.preempt_command(44), NvStatus::OK);
+        assert_eq!(st.preemptions, 1);
+        assert_eq!(st.last_completed_fence, 43);
+    }
+
+    #[test]
+    fn virtual_submission_advances_fence_only_on_completion() {
+        let mut st = WddmState::new();
+        let device = st.create_device(0).unwrap();
+        let context = st.create_context(device, 0, 1).unwrap();
+
+        assert_eq!(st.submit_command(context, 42, true), NvStatus::OK);
+        assert_eq!(st.virtual_commands_submitted, 1);
+        assert_eq!(st.last_completed_fence, 0);
+
+        st.enqueue_pending_fence(PendingFenceInterrupt {
+            valid: true,
+            node_ordinal: 0,
+            fence_id: 42,
+            monitored_value: 0,
+            is_hw_queue: false,
+        });
+        assert_eq!(st.take_pending_interrupt().unwrap().fence_id, 42);
+        assert_eq!(st.last_completed_fence, 42);
+    }
+
+    #[test]
     fn wddm_device_alloc_context_paging_submit_interrupt_lifecycle() {
         let mut st = WddmState::new();
         let dev = st.create_device(0).unwrap();
@@ -778,7 +815,7 @@ mod tests {
         assert_eq!(st.commands_submitted, 1);
         assert_eq!(st.virtual_commands_submitted, 1);
         assert_eq!(st.preemptions, 1);
-        assert_eq!(st.last_completed_fence, 44);
+        assert_eq!(st.last_completed_fence, 0);
 
         assert_eq!(st.control_interrupt(1, true), NvStatus::OK);
         assert_eq!(st.interrupt_mask, 1 << 1);

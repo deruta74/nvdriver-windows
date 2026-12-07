@@ -24,6 +24,12 @@ pub mod cmd {
     // NV0000_CTRL_GPU_*
     pub const NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS: u32 = 0x0000_0201;
     pub const NV0000_CTRL_CMD_GPU_GET_ID_INFO: u32 = 0x0000_0202;
+    pub const NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS: u32 = 0x0000_0204;
+    pub const NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS: u32 = 0x0000_0210;
+    pub const NV0000_CTRL_CMD_GPU_GET_SLI_CONFIG_INFO: u32 = 0x0000_0213;
+    pub const NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO: u32 = 0x0000_0102;
+    pub const NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID: u32 = 0x0000_0275;
+    pub const NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS: u32 = 0x0000_0301;
     pub const NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: u32 = 0x0000_0205;
     pub const NV0000_CTRL_CMD_GPU_GET_PROBED_IDS: u32 = 0x0000_0214;
     pub const NV0000_CTRL_CMD_GPU_ATTACH_IDS: u32 = 0x0000_0215;
@@ -781,6 +787,50 @@ pub fn dispatch_rm_control_with_gpu_id(
         }
         cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO => handle_gpu_id_info(gpu_id, params, false),
         cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => handle_gpu_id_info(gpu_id, params, true),
+        cmd::NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 1); // bit 0 = device 0 active
+            NvStatus::OK
+        }
+        cmd::NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS => {
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 1);
+            wr32(params, 4, 0);
+            NvStatus::OK
+        }
+        cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO => {
+            if params.len() < 108 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            params[0..93].fill(0);
+            params[96..101].fill(0);
+            params[104..108].fill(0);
+            NvStatus::OK
+        }
+        cmd::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID => {
+            if params.len() < 0x10c {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            // The CPU fallback cannot supply a GPU UUID and its returned length.
+            NvStatus::NOT_SUPPORTED
+        }
+        cmd::NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS => {
+            if params.len() < 16 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            params[0..16].fill(0xff);
+            NvStatus::OK
+        }
+        cmd::NV0000_CTRL_CMD_GPU_GET_SLI_CONFIG_INFO => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
         cmd::NV0000_CTRL_CMD_GPU_ATTACH_IDS => {
             if params.len() >= 0x84 {
                 wr32(params, 0x80, u32::MAX); // failedId = NV0000_CTRL_GPU_INVALID_ID
@@ -958,5 +1008,41 @@ pub fn dispatch_rm_control_with_gpu_id(
         }
         cmd::NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO => NvStatus::OK,
         _ => NvStatus::NOT_SUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cmd, dispatch_rm_control_with_gpu_id, NvStatus};
+
+    #[test]
+    fn uuid_from_gpu_id_preserves_output_when_unavailable() {
+        let gpu_id = 0x0100u32;
+        let mut params = [0xa5; 0x10c];
+        params[0..4].copy_from_slice(&gpu_id.to_le_bytes());
+        params[4..8].fill(0);
+        let original = params;
+
+        assert_eq!(
+            dispatch_rm_control_with_gpu_id(
+                None,
+                gpu_id,
+                cmd::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
+                &mut params,
+            ),
+            NvStatus::NOT_SUPPORTED,
+        );
+        assert_eq!(params, original);
+
+        assert_eq!(
+            dispatch_rm_control_with_gpu_id(
+                None,
+                gpu_id,
+                cmd::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
+                &mut params[..0x10b],
+            ),
+            NvStatus::INVALID_ARGUMENT,
+        );
+        assert_eq!(params, original);
     }
 }
