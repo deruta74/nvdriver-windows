@@ -606,7 +606,13 @@ impl RmServer {
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
         }
-        controls::dispatch_rm_control_with_gpu_id(identity, self.gpu_id, cmd, params)
+        controls::dispatch_rm_control_with_gpu_id_and_pci(
+            identity,
+            self.gpu_id,
+            self.adapter_pci.map(|pci| pci.vendor_device),
+            cmd,
+            params,
+        )
     }
 
     #[inline(never)]
@@ -1381,12 +1387,18 @@ fn fill_umdriver_private_for_adapter(
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 0x9001),
             _ => (0x0a04, 0x9004),
         };
-        let (sm_count, warps_per_sm): (u32, u32) = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => (80, 64),
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => (128, 48),
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (132, 64),
-            _ => (170, 48),
-        };
+        // NVIDIA RTX Blackwell GPU Architecture, Table 6: RTX 5070 GB205 SKU has 48 SMs.
+        let (sm_count, warps_per_sm): (u32, u32) =
+            if pci.is_some_and(|config| config.vendor_device == 0x2f04_10de) {
+                (48, 48)
+            } else {
+                match identity.map(|id| id.arch_family) {
+                    Some(crate::gpu::chip_arch::ArchFamily::Volta) => (80, 64),
+                    Some(crate::gpu::chip_arch::ArchFamily::Ada) => (128, 48),
+                    Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (132, 64),
+                    _ => (170, 48),
+                }
+            };
         out[0x022f..0x0233].copy_from_slice(&sm_count.to_le_bytes());
         out[0x024f..0x0253].copy_from_slice(&sm_arch_id.to_le_bytes());
         out[0x0257..0x025b].copy_from_slice(&warps_per_sm.to_le_bytes());
@@ -1908,6 +1920,27 @@ mod tests {
             u64::from_le_bytes(extended[0xb968..0xb970].try_into().unwrap()),
             vram_bytes
         );
+        assert_eq!(
+            u32::from_le_bytes(extended[0x022f..0x0233].try_into().unwrap()),
+            48
+        );
+        assert_eq!(
+            u32::from_le_bytes(extended[0x02d7..0x02db].try_into().unwrap()),
+            48 * 128
+        );
+        let mut gr_info = [0u8; 12];
+        gr_info[0..4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            rm.dispatch_control_params(
+                None,
+                0,
+                0,
+                controls::cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2,
+                &mut gr_info,
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(gr_info[8..12].try_into().unwrap()), 48);
         let (name, _) = extended[0xccf8..0xcd78].as_chunks::<2>();
         let name = name
             .iter()
@@ -1930,6 +1963,22 @@ mod tests {
             0x2f04
         );
 
+        let mut rtx5090_pci = pci;
+        rtx5090_pci.vendor_device = 0x2b85_10de;
+        rm.set_adapter_pci_config(Some(rtx5090_pci));
+        gr_info[8..12].fill(0);
+        assert_eq!(
+            rm.dispatch_control_params(
+                None,
+                0,
+                0,
+                controls::cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2,
+                &mut gr_info,
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(gr_info[8..12].try_into().unwrap()), 170);
+
         rm.set_adapter_pci_config(None);
         extended.fill(0);
         rm.query_umdriver_private(None, 1, &mut extended).unwrap();
@@ -1941,6 +1990,26 @@ mod tests {
             u64::from_le_bytes(extended[0xb968..0xb970].try_into().unwrap()),
             32_607 * 1024 * 1024
         );
+        assert_eq!(
+            u32::from_le_bytes(extended[0x022f..0x0233].try_into().unwrap()),
+            170
+        );
+        assert_eq!(
+            u32::from_le_bytes(extended[0x02d7..0x02db].try_into().unwrap()),
+            170 * 128
+        );
+        gr_info[8..12].fill(0);
+        assert_eq!(
+            rm.dispatch_control_params(
+                None,
+                0,
+                0,
+                controls::cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2,
+                &mut gr_info,
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(gr_info[8..12].try_into().unwrap()), 170);
     }
 
     #[test]

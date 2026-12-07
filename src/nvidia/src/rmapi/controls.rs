@@ -613,7 +613,11 @@ fn handle_bus_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
 }
 
 #[inline(never)]
-fn handle_gr_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+fn handle_gr_info_v2(
+    specs: &ChipSpecs,
+    pci_vendor_device: Option<u32>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
@@ -626,6 +630,8 @@ fn handle_gr_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
         let base = 4 + i * 8;
         let idx = rd32(params, base);
         let val = match idx {
+            // The shipped RTX 5070 GB205 SKU exposes 48 SMs (Blackwell Table 6).
+            0x00 if pci_vendor_device == Some(0x2f04_10de) => 48,
             0x00 => specs.sm_count,
             0x01 => 32, // warp size
             0x02 => specs.max_threads_per_sm,
@@ -775,6 +781,17 @@ pub fn dispatch_rm_control_with_gpu_id(
     control_cmd: u32,
     params: &mut [u8],
 ) -> NvStatus {
+    dispatch_rm_control_with_gpu_id_and_pci(identity, gpu_id, None, control_cmd, params)
+}
+
+#[inline(never)]
+pub(crate) fn dispatch_rm_control_with_gpu_id_and_pci(
+    identity: Option<ProbedIdentity>,
+    gpu_id: u32,
+    pci_vendor_device: Option<u32>,
+    control_cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
     let specs = chip_specs(identity);
     match control_cmd {
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION => handle_sys_build_version(params),
@@ -916,7 +933,7 @@ pub fn dispatch_rm_control_with_gpu_id(
         cmd::NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE
         | cmd::NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 => handle_thermal_temp(params),
         cmd::NV2080_CTRL_CMD_FIFO_GET_INFO => handle_fifo_info(params),
-        cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2 => handle_gr_info_v2(&specs, params),
+        cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2 => handle_gr_info_v2(&specs, pci_vendor_device, params),
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 => handle_fb_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO => handle_mc_arch_info(identity, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, params),
