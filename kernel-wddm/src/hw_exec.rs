@@ -1432,17 +1432,43 @@ impl HwExecManager {
         node_ordinal: u32,
         va_idx: usize,
     ) -> Option<usize> {
+        // ChWhy reason: 1 invalid input, 2 occupied context, 3 no free slot,
+        // 4 no VA handle, 5..=11 coherent DMA allocation, 12 unusable work token/status.
         if !gsp.ready || context_handle == 0 || va_idx >= MAX_HW_VASPACES {
+            let invalid = u32::from(!gsp.ready)
+                | (u32::from(context_handle == 0) << 1)
+                | (u32::from(va_idx >= MAX_HW_VASPACES) << 2);
+            klog::record(
+                b"ChWhy",
+                u64::from(context_handle),
+                1,
+                u64::from(node_ordinal),
+                u64::from(invalid),
+            );
             return None;
         }
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
-                return if self.channels[i].ready
-                    && self.channels[i].sem_cpu_va.load(Ordering::Acquire) != 0
-                    && self.channels[i].vaspace_idx == va_idx
-                {
+                let channel = &self.channels[i];
+                let ready = channel.ready;
+                let semaphore_ready = channel.sem_cpu_va.load(Ordering::Acquire) != 0;
+                let channel_va_idx = channel.vaspace_idx;
+                return if ready && semaphore_ready && channel_va_idx == va_idx {
                     Some(i)
                 } else {
+                    // d: ready[31], semaphore[30], slot[29:24], channel VA[23:16], requested VA[15:8].
+                    let flags = (u32::from(ready) << 31)
+                        | (u32::from(semaphore_ready) << 30)
+                        | ((i as u32) << 24)
+                        | ((channel_va_idx as u32) << 16)
+                        | ((va_idx as u32) << 8);
+                    klog::record(
+                        b"ChWhy",
+                        u64::from(context_handle),
+                        2,
+                        u64::from(channel.work_submit_token),
+                        u64::from(flags),
+                    );
                     None
                 };
             }
@@ -1454,20 +1480,112 @@ impl HwExecManager {
                 break;
             }
         }
-        let ch_idx = slot?;
+        let Some(ch_idx) = slot else {
+            klog::record(
+                b"ChWhy",
+                u64::from(context_handle),
+                3,
+                u64::from(node_ordinal),
+                MAX_HW_CHANNELS as u64,
+            );
+            return None;
+        };
         let va_h = self.vaspaces[va_idx].gsp_vaspace_handle;
         if va_h == 0 {
+            klog::record(
+                b"ChWhy",
+                u64::from(context_handle),
+                4,
+                va_idx as u64,
+                ch_idx as u64,
+            );
             return None;
         }
 
-        let instance_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
-        let userd_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
-        let mthdbuf_dma = unsafe { DmaAllocation::alloc_coherent(0x1_0000, DEFAULT_DMA_MAX_PHYS)? };
-        let err_notif_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
-        let gpfifo_dma =
-            unsafe { DmaAllocation::alloc_coherent(GPFIFO_RING_BYTES, DEFAULT_DMA_MAX_PHYS)? };
-        let fence_pb_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
-        let sem_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
+        let Some(instance_dma) =
+            (unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) })
+        else {
+            klog::record(
+                b"ChWhy",
+                u64::from(context_handle),
+                5,
+                ch_idx as u64,
+                0x1000,
+            );
+            return None;
+        };
+        let Some(userd_dma) =
+            (unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) })
+        else {
+            klog::record(
+                b"ChWhy",
+                u64::from(context_handle),
+                6,
+                ch_idx as u64,
+                0x1000,
+            );
+            return None;
+        };
+        let Some(mthdbuf_dma) =
+            (unsafe { DmaAllocation::alloc_coherent(0x1_0000, DEFAULT_DMA_MAX_PHYS) })
+        else {
+            klog::record(
+                b"ChWhy",
+                u64::from(context_handle),
+                7,
+                ch_idx as u64,
+                0x1_0000,
+            );
+            return None;
+        };
+        let Some(err_notif_dma) =
+            (unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) })
+        else {
+            klog::record(
+                b"ChWhy",
+                u64::from(context_handle),
+                8,
+                ch_idx as u64,
+                0x1000,
+            );
+            return None;
+        };
+        let Some(gpfifo_dma) =
+            (unsafe { DmaAllocation::alloc_coherent(GPFIFO_RING_BYTES, DEFAULT_DMA_MAX_PHYS) })
+        else {
+            klog::record(
+                b"ChWhy",
+                u64::from(context_handle),
+                9,
+                ch_idx as u64,
+                GPFIFO_RING_BYTES as u64,
+            );
+            return None;
+        };
+        let Some(fence_pb_dma) =
+            (unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) })
+        else {
+            klog::record(
+                b"ChWhy",
+                u64::from(context_handle),
+                10,
+                ch_idx as u64,
+                0x1000,
+            );
+            return None;
+        };
+        let Some(sem_dma) =
+            (unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) })
+        else {
+            klog::record(
+                b"ChWhy",
+                u64::from(context_handle),
+                11,
+                ch_idx as u64,
+                0x1000,
+            );
+            return None;
+        };
 
         let ch_va_base = KMD_VA_BASE + (ch_idx as u64) * 0x2_0000;
         let gpfifo_va = ch_va_base;
@@ -1908,6 +2026,13 @@ impl HwExecManager {
             }
             Some(ch_idx)
         } else {
+            klog::record(
+                b"ChWhy",
+                u64::from(context_handle),
+                12,
+                u64::from(s_tok),
+                u64::from(work_submit_token),
+            );
             None
         }
     }

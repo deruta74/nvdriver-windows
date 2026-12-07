@@ -3565,7 +3565,20 @@ unsafe fn ensure_deferred_channel(
     root_pd2_pa: u64,
     root_ap: u32,
 ) -> Option<usize> {
+    // BindWhy a=context, b=reason (1..=7), c=node, d=reason-specific detail.
+    // The return and lock paths are unchanged; only failed binds emit a record.
     if ch == 0 || root_pd2_pa == 0 || hw_exec.is_null() || gsp_session.is_null() {
+        let invalid = u32::from(ch == 0)
+            | (u32::from(root_pd2_pa == 0) << 1)
+            | (u32::from(hw_exec.is_null()) << 2)
+            | (u32::from(gsp_session.is_null()) << 3);
+        klog::record(
+            b"BindWhy",
+            u64::from(ch),
+            1,
+            u64::from(node_ord),
+            u64::from(invalid),
+        );
         return None;
     }
     let live = {
@@ -3573,6 +3586,7 @@ unsafe fn ensure_deferred_channel(
         unsafe { (*wddm_state).context_is_live(ch) }
     };
     if !live {
+        klog::record(b"BindWhy", u64::from(ch), 2, u64::from(node_ord), 0);
         return None;
     }
     let hw = unsafe { &mut *hw_exec };
@@ -3583,7 +3597,16 @@ unsafe fn ensure_deferred_channel(
     }
     match node_state.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) | Err(2) => {}
-        _ => return None,
+        Err(value) => {
+            klog::record(
+                b"BindWhy",
+                u64::from(ch),
+                3,
+                u64::from(node_ord),
+                u64::from(value),
+            );
+            return None;
+        }
     }
     let gsp = unsafe { &mut *gsp_session };
     if hw
@@ -3592,6 +3615,7 @@ unsafe fn ensure_deferred_channel(
         .any(|entry| entry.in_use && entry.context_handle == ch)
         && !unsafe { hw.retire_channel_for_rebind(gsp, bar0, ch) }
     {
+        klog::record(b"BindWhy", u64::from(ch), 4, u64::from(node_ord), 0);
         return None;
     }
     let ap = if root_ap == 1 {
@@ -3599,9 +3623,38 @@ unsafe fn ensure_deferred_channel(
     } else {
         Aperture::SystemCoherent
     };
-    let va_idx = unsafe { hw.bind_vaspace_live(gsp, bar0, root_pd2_pa, ap) }?;
-    let idx = unsafe { hw.ensure_channel_live(gsp, bar0, ch, node_ord, va_idx) }?;
-    hw_channel_matches_root(hw, idx, root_pd2_pa, root_ap).then_some(idx)
+    let Some(va_idx) = (unsafe { hw.bind_vaspace_live(gsp, bar0, root_pd2_pa, ap) }) else {
+        klog::record(
+            b"BindWhy",
+            u64::from(ch),
+            5,
+            u64::from(node_ord),
+            u64::from(root_ap),
+        );
+        return None;
+    };
+    let Some(idx) = (unsafe { hw.ensure_channel_live(gsp, bar0, ch, node_ord, va_idx) }) else {
+        klog::record(
+            b"BindWhy",
+            u64::from(ch),
+            6,
+            u64::from(node_ord),
+            va_idx as u64,
+        );
+        return None;
+    };
+    if hw_channel_matches_root(hw, idx, root_pd2_pa, root_ap) {
+        Some(idx)
+    } else {
+        klog::record(
+            b"BindWhy",
+            u64::from(ch),
+            7,
+            u64::from(node_ord),
+            idx as u64,
+        );
+        None
+    }
 }
 
 /// Slow GSP retries run on a separate PASSIVE worker. Completion polling and
