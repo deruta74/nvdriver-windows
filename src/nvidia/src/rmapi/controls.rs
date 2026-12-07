@@ -10,7 +10,7 @@
 //! All handlers are `#[inline(never)]` to keep kernel stack frames well below 1,024 bytes.
 
 use crate::gpu::chip_arch::ArchFamily;
-use crate::gpu::ProbedIdentity;
+use crate::gpu::{PciConfigIdentity, ProbedIdentity};
 use nv_win_abi::{NvStatus, DRIVER_VERSION};
 
 /// Standard NVIDIA RM Control Command IDs (`NV0000`, `NV0080`, `NV2080`).
@@ -538,15 +538,32 @@ fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> N
 }
 
 #[inline(never)]
-fn handle_bus_pci_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+fn handle_bus_pci_info(
+    specs: &ChipSpecs,
+    adapter_pci: Option<PciConfigIdentity>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 16 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let pci_dev_id = (u32::from(specs.pci_device_id) << 16) | 0x10de;
-    wr32(params, 0x00, pci_dev_id);
-    wr32(params, 0x04, 0x1761_19da); // subsys
-    wr32(params, 0x08, 0xa1); // rev
-    wr32(params, 0x0c, u32::from(specs.pci_device_id)); // pciExtDeviceId (live-verified [O])
+    let (vendor_device, subsystem, revision, ext_device) = match adapter_pci {
+        Some(pci) => (
+            pci.vendor_device,
+            pci.subsystem,
+            u32::from(pci.revision),
+            pci.vendor_device >> 16,
+        ),
+        None => (
+            (u32::from(specs.pci_device_id) << 16) | 0x10de,
+            0x1761_19da,
+            0xa1,
+            u32::from(specs.pci_device_id),
+        ),
+    };
+    wr32(params, 0x00, vendor_device);
+    wr32(params, 0x04, subsystem);
+    wr32(params, 0x08, revision);
+    wr32(params, 0x0c, ext_device); // pciExtDeviceId (live-verified [O])
     NvStatus::OK
 }
 
@@ -788,7 +805,7 @@ pub fn dispatch_rm_control_with_gpu_id(
 pub(crate) fn dispatch_rm_control_with_gpu_id_and_pci(
     identity: Option<ProbedIdentity>,
     gpu_id: u32,
-    pci_vendor_device: Option<u32>,
+    adapter_pci: Option<PciConfigIdentity>,
     control_cmd: u32,
     params: &mut [u8],
 ) -> NvStatus {
@@ -933,10 +950,12 @@ pub(crate) fn dispatch_rm_control_with_gpu_id_and_pci(
         cmd::NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE
         | cmd::NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 => handle_thermal_temp(params),
         cmd::NV2080_CTRL_CMD_FIFO_GET_INFO => handle_fifo_info(params),
-        cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2 => handle_gr_info_v2(&specs, pci_vendor_device, params),
+        cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2 => {
+            handle_gr_info_v2(&specs, adapter_pci.map(|pci| pci.vendor_device), params)
+        }
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 => handle_fb_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO => handle_mc_arch_info(identity, params),
-        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, params),
+        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, adapter_pci, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO => handle_bus_pci_bar_info(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => handle_bus_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO => {

@@ -609,7 +609,7 @@ impl RmServer {
         controls::dispatch_rm_control_with_gpu_id_and_pci(
             identity,
             self.gpu_id,
-            self.adapter_pci.map(|pci| pci.vendor_device),
+            self.adapter_pci,
             cmd,
             params,
         )
@@ -1888,6 +1888,57 @@ mod tests {
     use crate::gpu::gsp_boot::GspAbiVersion;
     use nv_win_abi::wddm::NVL_ESC_VERSION_1_2;
     use std::vec;
+
+    #[test]
+    fn bus_pci_info_reports_observed_adapter_identity_or_5090_default() {
+        let mut rm = RmServer::new();
+        let rtx5070 = PciConfigIdentity {
+            mirror_base: 0x0009_2000,
+            vendor_device: 0x2f04_10de,
+            subsystem: 0x89e6_1043,
+            revision: 0xa1,
+        };
+        let rtx5090 = PciConfigIdentity {
+            mirror_base: 0x0009_2000,
+            vendor_device: 0x2b85_10de,
+            subsystem: 0x1761_19da,
+            revision: 0xa1,
+        };
+        let synthetic_revision = PciConfigIdentity {
+            revision: 0xb2,
+            ..rtx5070
+        };
+
+        for (adapter_pci, expected) in [
+            (Some(rtx5070), [0x2f04_10de, 0x89e6_1043, 0xa1, 0x2f04]),
+            (
+                Some(synthetic_revision),
+                [0x2f04_10de, 0x89e6_1043, 0xb2, 0x2f04],
+            ),
+            (Some(rtx5090), [0x2b85_10de, 0x1761_19da, 0xa1, 0x2b85]),
+            (None, [0x2b85_10de, 0x1761_19da, 0xa1, 0x2b85]),
+        ] {
+            rm.set_adapter_pci_config(adapter_pci);
+            let mut params = [0xff; 16];
+            assert_eq!(
+                rm.dispatch_control_params(
+                    None,
+                    0,
+                    0,
+                    controls::cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO,
+                    &mut params,
+                ),
+                NvStatus::OK,
+            );
+            let actual = [
+                u32::from_le_bytes(params[0..4].try_into().unwrap()),
+                u32::from_le_bytes(params[4..8].try_into().unwrap()),
+                u32::from_le_bytes(params[8..12].try_into().unwrap()),
+                u32::from_le_bytes(params[12..16].try_into().unwrap()),
+            ];
+            assert_eq!(actual, expected, "adapter_pci={adapter_pci:?}");
+        }
+    }
 
     #[test]
     fn umdriver_private_reports_observed_rtx5070_identity() {
