@@ -2203,7 +2203,7 @@ impl GspRuntimeSession {
             return;
         }
         let mut n = 0u32;
-        while n < 16 && self.msgq_used(bar0) > 0 {
+        while n < 128 && self.msgq_used(bar0) > 0 {
             match self.recv_msg_620(bar0, 1_000) {
                 Ok(Some(Msg620::Rpc(rpc, plen))) => {
                     let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;

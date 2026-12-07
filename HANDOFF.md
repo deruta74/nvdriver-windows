@@ -4,7 +4,20 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 0. Latest Status (2026-12-05 — Wave 16 Live RTX 5090 UMD Bring-Up COMPLETE `[H]`)
+## 0. Latest Status (2026-12-06 — Waves 17–20 Live RTX 5090 CUDA 13.5, `llama.cpp`, Windows ML/DirectML, & `strata` + `Qwen4-35B-A3B` E2E COMPLETE `[H]`)
+
+- **All Four Target End-to-End GPU Workloads PASS Live on VFIO RTX 5090 (`GB202`, `0x2b85`) under Pure `#![no_std]` Rust `nvdriver_wddm.sys` `v0.5.7.155` (`oem188.inf`):**
+  - **Canonical `.sys` (`target/wddm/nvdriver_wddm.sys`, `DriverVer = 12/06/2026,0.5.7.155`):** `158,720` bytes, SHA-256 `9824208552b94ba6028faddcc52020f4c9673a2c257b02c669d64d7a25425536` (`ntoskrnl.exe`: 42 imports, `HAL.dll`: 1 import, `largest_stack: 616`, `simd_instructions: 0`, `FORCE_INTEGRITY` `0x01e0`, `validate_all.ps1` **6/6 PASS**, `46/46` Rust tests + `7/7` PE gate self-tests).
+  - **Stage 1 — CUDA 13.5 Wire & RM Surface (`live-wire-probe.exe`, `[H]`):** PASS (`\\.\NvAdminDevice`, `D3DKMTEscape`, `RM_ALLOC`/`RM_CONTROL`/`RM_FREE`, `UMDRIVERPRIVATE` all `0x00000000`).
+  - **Stage 2 — `llama.cpp` CUDA 13.5 (`sm_120`, FlashAttention, CUDA Graphs) + `Qwen4-35B-A3B-UD-Q4_K_XL` (`[H]`):** PASS — prompt eval `57.59 tok/s`, generation **`62.06 tok/s`**, **87 CUDA Graphs reused** (`0` reallocs), coherent output.
+  - **Stage 3 — Windows ML & DirectML Suite (`verify_all_gpu.ps1` x2 back-to-back, `NVIDIA_TF32_OVERRIDE=0`, `[H]`):** **4/4 PASS** on both consecutive runs — DXGI RTX 5090 (`30,720 MiB`), ORT DirectML EP (`min=31.594 ms`, `max_abs_err=1.430511e-06`, `cos_sim=1.00000000`), Inbox `Windows.AI.MachineLearning.dll` (`min=47.352 ms`, `max_abs_err=1.430511e-06`), ORT CUDA EP (`546/546` nodes, `min=2.920 ms`, `max_abs_err=1.668930e-06`, `cos_sim=1.00000000`).
+  - **Stage 4 — `strata` (`strata-q4-lite.exe` + `serve.server`) + `Qwen4-35B-A3B-Balanced` + Direct NVMe Engrams (`--ple-io direct`) + MTP (`--spec 2`) + INT8 KV (`[H]`):** PASS — 100% experts in VRAM (`18.20 GiB`), 160M-row `IQ4_NL` PLE table, `GET /health` HTTP 200, `POST /v1/chat/completions` HTTP 200 (`185.4 tok/s` prompt, **`75.2 tok/s`** generation, `51/73` MTP draft acceptance).
+  - **Key Fixes Landed:** GB202 `SM_120` `shader_isa_id` `0x9003 -> 0x9004` + `rev_id` at `UMDRIVERPRIVATE+0x00f4`, 4 MiB Node 3 `SET_SHADER_LOCAL_MEMORY_NON_THROTTLED` setup, DIRQL monotonic `LAST_NOTIFIED_NODE_FENCE` + TDR engine reset DDIs, and PASSIVE_LEVEL `GspLockGuard` in `dxgk_ddi_escape` / `admin.rs` eliminating DISPATCH_LEVEL priority-inversion deadlocks.
+  - **Full Report:** [reports/wave17-20-cuda-winml-strata-qwen4.md](reports/wave17-20-cuda-winml-strata-qwen4.md).
+
+---
+
+## 0a. Previous Status (2026-12-05 — Wave 16 Live RTX 5090 UMD Bring-Up COMPLETE `[H]`)
 
 - **Wave 16 Live RTX 5090 (`GB202`, `0x2b85`) UMD Bring-Up (`nvidia-smi` + Live CUDA 13.5 Discovery + WDDM 2.4 + Vulkan ICD Init) COMPLETE (`[H]`, ZERO BSODs, ZERO VM Reboots):**
   - **Canonical `.sys` (`target/wddm/nvdriver_wddm.sys`, `DriverVer = 12/05/2026,0.5.1.5`, installed as `oem21.inf`):** `111,616` bytes, SHA-256 `d9e2db2a7d27b1ee42920eba7c2b314ee8dd9ec779a1929c836986c459b9d373` (`ntoskrnl.exe` only: **39** imports, `largest_stack: 552`, `simd_instructions: 0`, `0` Rust/clippy warnings, `validate_all.ps1` **6/6 PASS**, `46/46` Rust tests + `7/7` PE gate self-tests).

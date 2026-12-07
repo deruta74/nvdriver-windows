@@ -48,16 +48,16 @@ Target coverage across all **43 discrete GPU chip tuples** (Maxwell 1 through Bl
 
 ## Verified Windows Workloads & Subsystem Parity
 
-*(Wave 16 live silicon bring-up `[H]` verified `nvdriver_wddm.sys` `v0.5.1.5` on VFIO RTX 5090 with live `nvidia-smi` (zero `ERR!`), live CUDA 13.5 device discovery (`cuInit=0`, `CC 12.0`, `170` SMs), and Vulkan `nvoglv64.dll` ICD initialization. CUDA context/kernel execution & Vulkan physical device enumeration are Wave 17.)*
+*(Waves 17–20 live silicon verification `[H]` verified `nvdriver_wddm.sys` `v0.5.7.155` (`oem188.inf`) on VFIO RTX 5090 across CUDA 13.5 compute, `llama.cpp` + `Qwen4-35B-A3B` (`62.06 tok/s`, FlashAttention + 87 CUDA Graphs), Windows ML / DirectML / Inbox `Windows.AI.MachineLearning.dll` / ORT-CUDA (4/4 PASS x2 back-to-back, `1.43e-06`–`1.67e-06` accuracy), and `strata` + `Qwen4-35B-A3B` + Direct NVMe Engrams + MTP + OpenAI HTTP API (`75.2 tok/s`). See `reports/wave17-20-cuda-winml-strata-qwen4.md`.)*
 
 | Subsystem / Workload | Verification Scope | Result vs. Stock NVIDIA Windows Driver |
 |---|---|---|
 | **WDDM 2.4 Miniport & GSP-RM Bring-Up (`nvdriver_wddm.sys`)** | `DriverEntry`, `DxgkInitialize (0x9006)`, BAR0/1/2, FSP CoT, WPR2, R620 `GMCAPI_CMD_GSP_INIT` -> `GspReady`, `ADAPTERPERFDATA` live temp, clean `GMCAPI_CMD_GSP_UNLOAD`, `pci.sys` V2 SBR fallback | **Live Verified `[H]`** on RTX 5090 (`v0.5.1.5`, `oem21.inf`, `Status: OK`, `0` BSODs) |
 | **Wire Surface (`\\.\NvAdminDevice` & `D3DKMTEscape`)** | `0x08DE0004`, `0x08DE0008`, live `GSP_RM_CONTROL` (`NVOS54` + inline `0x0500_002b`) + `0x47` continuations, CUDA/Vulkan KMD escapes, `UMDRIVERPRIVATE (0xCDF8)` | **Live Verified `[H]`** on RTX 5090 |
 | **NVML / `nvidia-smi` & Telemetry** | `nvidia-smi` & `nvidia-smi -q`: live GPU temp (`28–29 C`), `T.Limit`, power (`41–43W / 575W`), `P0`, VRAM (`0MiB / 32607MiB`), UUID, Part Number, GSP `620.67.01` | **Live Verified `[H]`** (`rc = 0`, **zero `ERR!` cells**; minor `Bus-Id` `00:00.0` polish pending) |
-| **CUDA & AI Compute (`nvcuda64.dll`, CUDA 13.5)** | `cuInit=0`, `cuDriverGetVersion=13050`, `cuDeviceGetCount=1`, `NVIDIA GeForce RTX 5090`, `32607 MiB`, `CC 12.0`, `170` SMs live from GSP-RM, `PCI_BUS=6`, `VMM=1` | **Discovery Live Verified `[H]`** (`cuCtxCreate_v2=101` + kernel execution are Wave 17) |
+| **CUDA & AI Compute (`nvcuda64.dll`, CUDA 13.5)** | `live-wire-probe`, `llama.cpp` + `Qwen4-35B-A3B` (`62.06 tok/s`, FlashAttention, 87 CUDA Graphs), `strata` + `Qwen4-35B-A3B` (`75.2 tok/s`, `--ple-io direct`, MTP), ORT CUDA EP (`546/546` nodes, `2.92 ms`, `max_abs_err=1.67e-06`) | **Live Verified E2E `[H]`** (`v0.5.7.155`, `oem188.inf`) |
 | **Windows Desktop (WDDM VidPn / DWM)** | WDDM 2.4 display DDIs, DCB connector enumeration, EDID, multi-monitor modesetting, HDR, VRR/G-Sync | *WDDM 2.4 display DDIs live started `[H]`; offline 4K VRR/MPO3 `[V]`; live monitor scanout is Wave 17* |
-| **3D Graphics & Gaming (Vulkan / D3D12)** | `vulkan-1.dll` -> `nv-vk64.json` -> `nvoglv64.dll` ICD init + `nvgpucomp64.dll` load; WDDM `VidMm`/`VidSch` | **ICD Init Live Verified `[H]`** (`vkEnumeratePhysicalDevices=0` + D3D12/Vulkan submission are Wave 17) |
+| **D3D12 / DirectML / Windows ML & Vulkan** | DXGI RTX 5090 (`30720 MiB`), ORT DirectML EP (`31.59 ms`, `max_abs_err=1.43e-06`, `cos_sim=1.00000000`), Inbox `Windows.AI.MachineLearning.dll` (`47.35 ms`, `max_abs_err=1.43e-06`), GB202 `SM_120` ISA (`0x9004`), 4 MiB Node 3 local memory, `nvoglv64.dll` ICD init | **D3D12 / DirectML / Inbox WinML Live Verified E2E `[H]`** (`v0.5.7.155`, 4/4 PASS x2) |
 
 ---
 

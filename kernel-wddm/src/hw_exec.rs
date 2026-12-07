@@ -1343,6 +1343,22 @@ impl HwExecManager {
         self.map_kmd_pages(va_idx, gpfifo_va, gpfifo_dma.phys_addr(), 16);
         self.map_kmd_pages(va_idx, fence_pb_va, fence_pb_dma.phys_addr(), 1);
         self.map_kmd_pages(va_idx, sem_va, sem_dma.phys_addr(), 1);
+        let rpd2 = self.vaspaces[va_idx].root_pd2_pa;
+        if rpd2 != 0 {
+            if let Some(ref kmd_pd1) = self.vaspaces[va_idx].kmd_pd1_dma {
+                if let Ok(pde) = encode_pde_v3(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false)
+                {
+                    let rp = unsafe {
+                        crate::nt::MmMapIoSpaceEx(rpd2, 0x1000, crate::nt::PAGE_READWRITE)
+                    };
+                    if !rp.is_null() {
+                        unsafe { ptr::write_volatile(rp.cast::<u64>().add(KMD_PD2_INDEX), pde) };
+                        unsafe { crate::nt::MmUnmapIoSpace(rp, 0x1000) };
+                        fence(Ordering::SeqCst);
+                    }
+                }
+            }
+        }
 
         let client = gsp.static_info.internal_client;
         let device = gsp.static_info.internal_device;
@@ -1702,6 +1718,7 @@ impl HwExecManager {
                     }
                 }
             }
+            flush_tlb_gb202(bar0);
             let (sv, gg, el) = unsafe {
                 self.submit_and_wait(bar0, ch_idx, &init_gp[..init_cnt], 0x55aa, 100_000)
             };
@@ -2493,25 +2510,77 @@ impl HwExecManager {
         ch_idx: usize,
         gp_va: u64,
         gp_count: u32,
+        sub_gp_va: u64,
+        sub_gp_count: u32,
         fence_id: u32,
         engine_ordinal: u32,
         bar1_pa: u64,
         bar1_size: u64,
     ) -> bool {
-        let n = unsafe { self.read_d3d_gpfifo(ch_idx, gp_va, gp_count, bar1_pa, bar1_size) };
-        if n > 0 {
+        let mut sub_entries = [0u64; 8];
+        let mut sub_n = 0usize;
+        if sub_gp_count > 0 && sub_gp_va != 0 && self.channels[ch_idx].siblings[0].ready {
+            let rn = unsafe {
+                self.read_d3d_gpfifo(ch_idx, sub_gp_va, sub_gp_count.min(8), bar1_pa, bar1_size)
+            };
+            let mut k = 0usize;
+            while k < rn && k < 8 {
+                sub_entries[k] = self.d3d_gp_scratch[k];
+                k += 1;
+            }
+            sub_n = k;
+        }
+        let mut n = unsafe { self.read_d3d_gpfifo(ch_idx, gp_va, gp_count, bar1_pa, bar1_size) };
+        if self.channels[ch_idx].node_ordinal == 3 && n >= 1 && n < 255 {
+            if let Some(ref mut fpb) = self.channels[ch_idx].fence_pb_dma {
+                let slot_off = 63usize * 64;
+                let pb = unsafe { fpb.as_mut_ptr().add(slot_off).cast::<u32>() };
+                unsafe {
+                    core::ptr::write_volatile(pb.add(0), 0x2003_20b9);
+                    core::ptr::write_volatile(pb.add(1), 0);
+                    core::ptr::write_volatile(pb.add(2), 0x0040_0000);
+                    core::ptr::write_volatile(pb.add(3), 170);
+                    core::ptr::write_volatile(pb.add(4), 0x2003_01e6);
+                    core::ptr::write_volatile(pb.add(5), 0);
+                    core::ptr::write_volatile(pb.add(6), 0x1000_0000);
+                    core::ptr::write_volatile(pb.add(7), 0x0000_0200);
+                }
+                let pb_va = self.channels[ch_idx].fence_pb_va + (slot_off as u64);
+                if let Ok(gp_fix) =
+                    GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 32, false)
+                {
+                    let ins = if n >= 4 { 3 } else { 0 };
+                    let mut idx = n;
+                    while idx > ins {
+                        self.d3d_gp_scratch[idx] = self.d3d_gp_scratch[idx - 1];
+                        idx -= 1;
+                    }
+                    self.d3d_gp_scratch[ins] = gp_fix.0;
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 || sub_n > 0 {
             flush_tlb_gb202(bar0);
         }
         let in_flight = self.channels[ch_idx]
             .submitted_fence
             .load(Ordering::Acquire)
             > self.channels[ch_idx].notified_fence.load(Ordering::Acquire);
-        if n == 0 && !in_flight {
+        if n == 0 && sub_n == 0 && !in_flight {
             return true;
+        }
+        if sub_n > 0 && self.channels[ch_idx].siblings[0].ready {
+            self.channels[ch_idx].siblings[0]
+                .submitted_fence
+                .store(fence_id, Ordering::Release);
+            unsafe {
+                self.ring_sibling_slice(bar0, ch_idx, 0, &sub_entries[..sub_n], fence_id);
+            }
         }
         let ptr = self.d3d_gp_scratch.as_ptr();
         let entries = unsafe { core::slice::from_raw_parts(ptr, n) };
-        unsafe { self.submit_async_ex(bar0, ch_idx, entries, fence_id, engine_ordinal, 200, false) }
+        unsafe { self.submit_async_ex(bar0, ch_idx, entries, fence_id, engine_ordinal, 0, false) }
     }
 
     /// Tears down all live channels & VASpaces and frees the `HwExecManager` pool block.

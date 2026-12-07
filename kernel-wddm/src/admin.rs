@@ -298,7 +298,7 @@ unsafe fn handle_admin_rm_control_nvos54(
     let rm_st = if !ctx_ptr.is_null() {
         let ctx = unsafe { &mut *ctx_ptr };
         let identity = ctx.adapter.identity;
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _gsp_guard = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
         if !bus_v2_raw.is_null() && !ctx.gsp_session.is_null() {
             let vslice =
                 unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
@@ -476,7 +476,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     } else if !ctx_ptr.is_null() {
         let ctx = unsafe { &mut *ctx_ptr };
         let identity = ctx.adapter.identity;
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _gsp_guard = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             ctx.rm_server.dispatch_admin_enum_adapters(buf)
         } else {

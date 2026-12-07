@@ -12,17 +12,24 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
-struct GspLockGuard<'a> {
+pub(crate) struct GspLockGuard<'a> {
     lock: &'a AtomicU32,
 }
 impl<'a> GspLockGuard<'a> {
     #[inline(never)]
-    fn acquire(lock: &'a AtomicU32) -> Self {
+    pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
+        let mut spins = 0u32;
         while lock
             .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            unsafe { crate::nt::KeStallExecutionProcessor(5) };
+            spins = spins.wrapping_add(1);
+            if (spins & 0x3f) == 0 {
+                let interval: i64 = -1_000; // 100 us yield at PASSIVE_LEVEL
+                unsafe { KeDelayExecutionThread(0, 0, &interval) };
+            } else {
+                unsafe { crate::nt::KeStallExecutionProcessor(5) };
+            }
         }
         Self { lock }
     }
@@ -212,7 +219,8 @@ pub struct PendingD3dSub {
     pub fence_id: u32,
     pub gp_va: u64,
     pub gp_count: u32,
-    pub _pad: u32,
+    pub sub_gp_count: u32,
+    pub sub_gp_va: u64,
 }
 
 impl PendingD3dSub {
@@ -224,7 +232,8 @@ impl PendingD3dSub {
             fence_id: 0,
             gp_va: 0,
             gp_count: 0,
-            _pad: 0,
+            sub_gp_count: 0,
+            sub_gp_va: 0,
         }
     }
 }
@@ -991,8 +1000,16 @@ pub struct DriverInitializationData {
     /// `+0x230` (slot 70): `DxgkDdiQueryVidPnHWCapability`
     pub dxgk_ddi_query_vid_pn_hw_capability:
         Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
-    /// `+0x238..+0x250`: WDDM 1.2 power/engine TDR slots (4 slots)
-    pub _reserved_238_258: [Pvoid; 4],
+    /// `+0x238` (slot 71): `DxgkDdiSetPowerComponentFState`
+    pub _reserved_238: Pvoid,
+    /// `+0x240` (slot 72): `DxgkDdiQueryDependentEngineGroup`
+    pub dxgk_ddi_query_dependent_engine_group:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x248` (slot 73): `DxgkDdiQueryEngineStatus`
+    pub dxgk_ddi_query_engine_status:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x250` (slot 74): `DxgkDdiResetEngine`
+    pub dxgk_ddi_reset_engine: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
     /// `+0x258` (slot 75): `DxgkDdiStopDeviceAndReleasePostDisplayOwnership`
     pub dxgk_ddi_stop_device_and_release_post_display_ownership:
         Option<unsafe extern "system" fn(Pvoid, u32, Pvoid) -> NtStatusRaw>,
@@ -1354,6 +1371,10 @@ impl DriverInitializationData {
             table.dxgk_ddi_create_context = Some(dxgk_ddi_create_context);
             table.dxgk_ddi_destroy_context = Some(dxgk_ddi_destroy_context);
             table.dxgk_ddi_query_vid_pn_hw_capability = Some(dxgk_ddi_query_vid_pn_hw_capability);
+            table.dxgk_ddi_query_dependent_engine_group =
+                Some(dxgk_ddi_query_dependent_engine_group);
+            table.dxgk_ddi_query_engine_status = Some(dxgk_ddi_query_engine_status);
+            table.dxgk_ddi_reset_engine = Some(dxgk_ddi_reset_engine);
             table.dxgk_ddi_stop_device_and_release_post_display_ownership =
                 Some(dxgk_ddi_stop_device_and_release_post_display_ownership);
             table.dxgk_ddi_system_display_enable = Some(dxgk_ddi_system_display_enable);
@@ -1621,6 +1642,15 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     ctx.dxgk_interface = unsafe { *dxgk_interface };
+    for f in &LAST_NOTIFIED_NODE_FENCE {
+        f.store(0, Ordering::Release);
+    }
+    for f in &ctx.last_completed_fence {
+        f.store(0, Ordering::Release);
+    }
+    ctx.d3d_q_head.store(0, Ordering::Release);
+    ctx.d3d_q_tail.store(0, Ordering::Release);
+    ctx.gsp_lock.store(0, Ordering::Release);
 
     // Query translated PCI BAR resources via `DXGKRNL_INTERFACE::DxgkCbGetDeviceInformation` (`+0x18`).
     let mut dev_info = DxgkDeviceInfo {
@@ -1962,6 +1992,14 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     clear_active_adapter_ctx(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
     unsafe { stop_hw_completion_poller(ctx) };
+    for f in &LAST_NOTIFIED_NODE_FENCE {
+        f.store(0, Ordering::Release);
+    }
+    for f in &ctx.last_completed_fence {
+        f.store(0, Ordering::Release);
+    }
+    ctx.d3d_q_head.store(0, Ordering::Release);
+    ctx.d3d_q_tail.store(0, Ordering::Release);
     if !ctx.hw_exec.is_null() {
         let gsp_opt = if ctx.gsp_session.is_null() {
             None
@@ -2202,7 +2240,7 @@ unsafe extern "system" fn dxgk_ddi_commit_vid_pn(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
     NtStatus::from_nv_status(ctx.display.commit_mode(0, DisplayMode::UHD_4K_60)).raw()
 }
 
@@ -2293,6 +2331,72 @@ unsafe extern "system" fn dxgk_ddi_set_power_state(
 }
 
 unsafe extern "system" fn dxgk_ddi_reset_device(_miniport_device_context: Pvoid) {}
+unsafe extern "system" fn dxgk_ddi_query_dependent_engine_group(
+    _miniport_device_context: Pvoid,
+    p_args: Pvoid,
+) -> NtStatusRaw {
+    if !p_args.is_null() {
+        // DXGKARG_QUERYDEPENDENTENGINEGROUP: +0x00 NodeOrdinal, +0x04 EngineOrdinal, +0x08 DependentNodeOrdinalMask
+        let w = p_args.cast::<u32>();
+        let node = unsafe { *w.add(0) };
+        unsafe { *w.add(2) = 1u32.checked_shl(node).unwrap_or(0) };
+    }
+    NtStatus::SUCCESS.raw()
+}
+unsafe extern "system" fn dxgk_ddi_query_engine_status(
+    _miniport_device_context: Pvoid,
+    p_args: Pvoid,
+) -> NtStatusRaw {
+    if !p_args.is_null() {
+        // DXGKARG_QUERYENGINESTATUS: +0x00 NodeOrdinal, +0x04 EngineOrdinal, +0x08 EngineStatus (bit 0 = Responsive)
+        let w = p_args.cast::<u32>();
+        unsafe { *w.add(2) = 1 };
+    }
+    NtStatus::SUCCESS.raw()
+}
+unsafe extern "system" fn dxgk_ddi_reset_engine(
+    miniport_device_context: Pvoid,
+    p_args: Pvoid,
+) -> NtStatusRaw {
+    // DXGKARG_RESETENGINE: +0x00 NodeOrdinal, +0x04 EngineOrdinal, +0x08 LastAbortedFenceId
+    if !p_args.is_null() {
+        let w = p_args.cast::<u32>();
+        let node = unsafe { *w.add(0) };
+        let eng = unsafe { *w.add(1) };
+        let mut last_fence = 0u32;
+        if !miniport_device_context.is_null() {
+            let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+            if !ctx.hw_exec.is_null() {
+                let hw = unsafe { &*ctx.hw_exec };
+                for ch in &hw.channels {
+                    if ch.in_use && ch.node_ordinal == node {
+                        let sub = ch.submitted_fence.load(Ordering::Acquire);
+                        let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
+                        if sem_va != 0 && sub > 0 {
+                            unsafe { core::ptr::write_volatile(sem_va as *mut u32, sub) };
+                        }
+                        ch.notified_fence.fetch_max(sub, Ordering::AcqRel);
+                        if sub > last_fence {
+                            last_fence = sub;
+                        }
+                    }
+                }
+                if (node as usize) < 4 && last_fence > 0 {
+                    LAST_NOTIFIED_NODE_FENCE[node as usize].fetch_max(last_fence, Ordering::AcqRel);
+                }
+            }
+        }
+        unsafe { *w.add(2) = last_fence };
+        klog::record(
+            b"ResetEng",
+            u64::from(node),
+            u64::from(eng),
+            u64::from(last_fence),
+            0,
+        );
+    }
+    NtStatus::SUCCESS.raw()
+}
 
 unsafe extern "system" fn dxgk_ddi_unload() {
     klog::record(b"Unload", 0, 0, 0, 0);
@@ -2463,7 +2567,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 klog::record_u64x2(b"PhysAdpH", in_handle, dev_handle);
                 out.fill(0);
                 // +0x00: NumExecutionNodes = 3, +0x02: PagingNodeIndex = 2
-                out[0x00..0x02].copy_from_slice(&3u16.to_le_bytes());
+                out[0x00..0x02].copy_from_slice(&4u16.to_le_bytes());
                 out[0x02..0x04].copy_from_slice(&2u16.to_le_bytes());
                 // +0x08: DxgkPhysicalAdapterHandle = DXGKRNL_INTERFACE.DeviceHandle
                 out[0x08..0x10].copy_from_slice(&dev_handle.to_le_bytes());
@@ -3024,6 +3128,17 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         return 0;
     }
     let s = unsafe { &*context.cast::<SyncNotifyCtx>() };
+    if s.data.interrupt_type == 1 {
+        let node = s.data.node_ordinal as usize;
+        let fence = s.data.submission_fence_id;
+        if node < 4 {
+            let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
+            if fence <= prev && prev.wrapping_sub(fence) < 0x8000_0000 {
+                return 0;
+            }
+            LAST_NOTIFIED_NODE_FENCE[node].store(fence, Ordering::Release);
+        }
+    }
     let iface = unsafe { &*s.dxgk_interface };
     if let Some(notify) = iface.dxgk_cb_notify_interrupt {
         unsafe { notify(iface.device_handle, &s.data) };
@@ -3036,6 +3151,13 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
 
 /// Safely reports `DXGK_INTERRUPT_DMA_COMPLETED` + queues DPC at device DIRQL via
 /// `DxgkCbSynchronizeExecution`. Must NOT hold `ctx.state_lock`.
+static LAST_NOTIFIED_NODE_FENCE: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+
 #[inline(never)]
 unsafe fn notify_dma_completed_sync(
     ctx: &WddmAdapterContext,
@@ -3043,6 +3165,12 @@ unsafe fn notify_dma_completed_sync(
     node_ordinal: u32,
     engine_ordinal: u32,
 ) {
+    if (node_ordinal as usize) < 4 {
+        let prev = LAST_NOTIFIED_NODE_FENCE[node_ordinal as usize].load(Ordering::Acquire);
+        if fence_id <= prev && prev.wrapping_sub(fence_id) < 0x8000_0000 {
+            return;
+        }
+    }
     if (node_ordinal as usize) < ctx.last_completed_fence.len() {
         ctx.last_completed_fence[node_ordinal as usize].fetch_max(fence_id, Ordering::Release);
     }
@@ -3238,6 +3366,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                         ch_idx,
                         item.gp_va,
                         item.gp_count,
+                        item.sub_gp_va,
+                        item.sub_gp_count,
                         item.fence_id,
                         item.eng_ord,
                         ctx.bar1_pa,
@@ -3673,7 +3803,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 while i < count {
                     let src = unsafe { *upd.p_page_table_entries.add(if repeat { 0 } else { i }) };
                     let valid = (src.flags & 1) != 0 && (src.flags & 2) == 0;
-                    let cached = (src.flags & 4) != 0;
+                    let cached = (src.flags & 4) != 0 || ((src.flags >> 5) & 0x1f) == 1;
                     let ro = (src.flags & 8) != 0;
                     let seg = ((src.flags >> 5) & 0x1f) as u32;
                     let ap = if seg == 1 {
@@ -3858,6 +3988,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let mut gp_overflow = false;
     let mut d3d_gp_va = 0u64;
     let mut d3d_gp_count = 0u32;
+    let mut d3d_sub_gp_va = 0u64;
+    let mut d3d_sub_gp_count = 0u32;
     let umd_priv_sz = if arg.dma_buffer_umd_private_data_size != 0 {
         arg.dma_buffer_umd_private_data_size
             .min(arg.dma_buffer_private_data_size)
@@ -3905,6 +4037,20 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 if h18 > 0 && h20 != 0 {
                     d3d_gp_va = h20;
                     d3d_gp_count = h18;
+                    if node_ord == 3 && pdata.len() >= 0x290 {
+                        let sub_n = u32::from_le_bytes(pdata[0x274..0x278].try_into().unwrap());
+                        let sub_cnt = u32::from_le_bytes(pdata[0x284..0x288].try_into().unwrap());
+                        let sub_off = u64::from_le_bytes(pdata[0x288..0x290].try_into().unwrap());
+                        if sub_n >= 2 && sub_cnt > 0 && sub_off != 0 {
+                            d3d_sub_gp_count = sub_cnt;
+                            d3d_sub_gp_va = h20.wrapping_add(sub_off);
+                            klog::record_u64x2(
+                                b"D3dSub",
+                                (u64::from(fence_id) << 32) | u64::from(sub_cnt),
+                                d3d_sub_gp_va,
+                            );
+                        }
+                    }
                 }
             } else if gp_count == 0 {
                 // Unknown/D3D11/DWM NVDA layout: log and complete cleanly without slamming
@@ -3947,7 +4093,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 fence_id,
                 gp_va: d3d_gp_va,
                 gp_count: d3d_gp_count,
-                _pad: 0,
+                sub_gp_count: d3d_sub_gp_count,
+                sub_gp_va: d3d_sub_gp_va,
             };
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
@@ -4048,8 +4195,8 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
         u64::from(eng_ord),
         u64::from(arg.flags),
     );
-    let last_done = if (node_ord as usize) < ctx.last_completed_fence.len() {
-        ctx.last_completed_fence[node_ord as usize].load(Ordering::Acquire)
+    let last_done = if (node_ord as usize) < 4 {
+        LAST_NOTIFIED_NODE_FENCE[node_ord as usize].load(Ordering::Acquire)
     } else {
         0
     };
@@ -4121,7 +4268,6 @@ unsafe extern "system" fn dxgk_ddi_escape(
         (0, 0)
     };
     let res = if !ctx.gsp_session.is_null() {
-        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
         let gsp = unsafe { &mut *ctx.gsp_session };
         unsafe {
             gsp.dispatch_escape(
