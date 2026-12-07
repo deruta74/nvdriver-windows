@@ -1772,6 +1772,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                     klog::record(b"FlrPend", u64::from(flr_st as u32), 0, 0, 0);
                     sbr_restart_pending = true;
                 } else {
+                    if flr_st == NtStatus::SUCCESS.raw() {
+                        unsafe { (*ctx.gsp_session).release_dma_after_reset() };
+                    }
                     let wait_250ms: i64 = -2_500_000;
                     unsafe { crate::nt::KeDelayExecutionThread(0, 0, &wait_250ms) };
                     if let Some(remapped) = unsafe { MappedBar0::map(bar0) } {
@@ -1841,6 +1844,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                         ctx.bar0_map = remapped;
                     }
                 } else {
+                    unsafe { gsp.release_dma_after_reset() };
                     let wait_250ms: i64 = -2_500_000;
                     let wait_50ms: i64 = -500_000;
                     unsafe { crate::nt::KeDelayExecutionThread(0, 0, &wait_250ms) };

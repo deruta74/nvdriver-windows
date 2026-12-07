@@ -23,11 +23,11 @@ use nv_win_core::gpu::ga10x_gsp::{
     GSP_PAGE, LIBOS_LOG_BYTES,
 };
 use nv_win_core::gpu::gsp_boot::{
-    init_wpr_meta_gh100, is_wpr2_up, poll_gh100_bcr_boot_done, Gh100WprInputs, GspRadix3Layout,
-    PageRun, GB20X_NON_WPR_HEAP_SIZE, GB20X_PMU_RESERVED, GB20X_WPR_HEAP_SIZE,
+    init_wpr_meta_gh100, is_wpr2_up, poll_gh100_bcr_boot_done, Gh100WprInputs, GspDmaOwner,
+    GspRadix3Layout, PageRun, GB20X_NON_WPR_HEAP_SIZE, GB20X_PMU_RESERVED, GB20X_WPR_HEAP_SIZE,
     NV_PFB_PRI_MMU_WPR2_ADDR_HI, NV_PFB_PRI_MMU_WPR2_ADDR_LO, NV_PGSP_FALCON_HWCFG2,
     NV_PGSP_FALCON_MAILBOX0, NV_PGSP_FALCON_MAILBOX1, NV_PGSP_FALCON_OS, NV_PGSP_RISCV_CPUCTL,
-    RISCV_CPUCTL_ACTIVE, RISCV_CPUCTL_HALTED,
+    RISCV_CPUCTL_ACTIVE,
 };
 use nv_win_core::gpu::gsp_image::GspElfImage;
 use nv_win_core::gpu::gsp_live::{ConfidentialComputeState, LibosLogCursor, NV_PFB_PRI_MMU_CC_CTL};
@@ -57,6 +57,7 @@ const NV_USABLE_FB_SIZE_IN_MB: u32 = 0x0011_83a4;
 #[derive(Clone, Copy)]
 pub enum GspStartError {
     PciIdentityUnavailable,
+    DmaStillInUse,
     Boot(NvStatus),
 }
 
@@ -64,6 +65,7 @@ impl GspStartError {
     pub fn status(self) -> NvStatus {
         match self {
             Self::PciIdentityUnavailable => NvStatus::INVALID_DATA,
+            Self::DmaStillInUse => NvStatus::STATE_IN_USE,
             Self::Boot(status) => status,
         }
     }
@@ -154,7 +156,7 @@ enum Msg620 {
 /// Kept strictly off the kernel stack to preserve `largest_stack <= 1024`.
 pub struct GspRuntimeSession {
     pub ready: bool,
-    pub fsp_sent: bool,
+    dma_owner: GspDmaOwner,
     pub phase: BootPhase,
     pub queues: Queues,
     /// Monotonic R620 V2 `cmdq` write pointer mirrored to `BAR0[NV_PGSP_QUEUE_HEAD_0]` (`0x110c00`).
@@ -211,6 +213,7 @@ impl GspRuntimeSession {
         let ptr = raw.cast::<Self>();
         unsafe {
             ptr::write_bytes(ptr, 0, 1);
+            (*ptr).dma_owner = GspDmaOwner::Host;
             (*ptr).phase = BootPhase::Reset;
             (*ptr).queues = Queues::new(GSP_QUEUE_BYTES);
             (*ptr).log_cursor = LibosLogCursor::new();
@@ -635,18 +638,19 @@ impl GspRuntimeSession {
     /// and frees DMA only once GSP RISC-V is confirmed halted (preventing DMA-after-free).
     #[inline(never)]
     pub unsafe fn stop_live(&mut self, bar0: &mut MappedBar0) {
-        if !self.fsp_sent && !self.ready {
+        if self.dma_owner.can_release() && !self.ready {
             self.release_dma();
             return;
         }
-        if bar0.read32(0) == u32::MAX {
+        // A halted GSP does not prove that an incomplete FSP CoT handoff has stopped DMA.
+        if self.dma_owner == GspDmaOwner::FspHandoff || bar0.read32(0) == u32::MAX {
             self.ready = false;
-            self.fsp_sent = false;
-            self.release_dma();
+            self.phase = BootPhase::Reset;
+            klog::record(b"GspLeakDm", 1, 0, 0, 0);
             return;
         }
         let gsp_active = (bar0.read32(NV_PGSP_RISCV_CPUCTL) & RISCV_CPUCTL_ACTIVE) != 0;
-        if self.ready || (self.fsp_sent && self.shm_dma.is_some() && gsp_active) {
+        if self.ready || (!self.dma_owner.can_release() && self.shm_dma.is_some() && gsp_active) {
             // R620 (`621.01` `0x1401ba4eb`): `GMCAPI_CMD_GSP_UNLOAD (0x0001_0004)` with 8-byte
             // `0u64` flags payload cleanly shuts down GSP-RM, tears down WPR2, and halts RISC-V.
             zero_bytes(&mut self.wire_buf[..8]);
@@ -682,23 +686,23 @@ impl GspRuntimeSession {
                     }
                 }
                 let cpuctl = bar0.read32(NV_PGSP_RISCV_CPUCTL);
-                if cpuctl != u32::MAX && (cpuctl & RISCV_CPUCTL_HALTED) != 0 {
+                if self.dma_owner.after_cpu_halt(cpuctl).can_release() {
                     break;
                 }
                 sleep_us(2_000);
             }
             self.ready = false;
         }
-        let mut halted = false;
         let dl = now_us().saturating_add(2_000_000);
         while now_us() < dl {
             let cpuctl = bar0.read32(NV_PGSP_RISCV_CPUCTL);
-            if cpuctl != u32::MAX && (cpuctl & RISCV_CPUCTL_HALTED) != 0 {
-                halted = true;
+            self.dma_owner = self.dma_owner.after_cpu_halt(cpuctl);
+            if self.dma_owner.can_release() {
                 break;
             }
             sleep_us(2_000);
         }
+        let halted = self.dma_owner.can_release();
         klog::record(
             b"GspUnload",
             u64::from(halted),
@@ -708,7 +712,6 @@ impl GspRuntimeSession {
         );
         if halted {
             fsp::program_sysmem_flush(bar0, 0);
-            self.fsp_sent = false;
             self.release_dma();
         } else {
             // Keep DMA pinned rather than freeing memory while GSP could still touch it.
@@ -737,9 +740,11 @@ impl GspRuntimeSession {
 
     /// Releases all coherent DMA buffers owned by this session.
     #[inline(never)]
-    pub fn release_dma(&mut self) {
+    fn release_dma(&mut self) {
+        if !self.dma_owner.can_release() {
+            return;
+        }
         self.ready = false;
-        self.fsp_sent = false;
         self.phase = BootPhase::Reset;
         self.cmdq_write_ptr = 0;
         self.msgq_read_ptr = 0;
@@ -821,15 +826,22 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Reclaims a previous session's buffers after the PCI bus confirms a completed reset.
+    ///
+    /// # Safety
+    /// The caller must have received `STATUS_SUCCESS` for a reset of this GPU.
+    pub unsafe fn release_dma_after_reset(&mut self) {
+        self.dma_owner = GspDmaOwner::Host;
+        self.release_dma();
+    }
+
     /// Destroys a NonPagedPool `GspRuntimeSession` pointer safely.
     #[inline(never)]
     pub unsafe fn destroy(ptr: *mut Self) {
         if !ptr.is_null() {
             unsafe {
-                // Only free DMA if `stop_live` already cleared `fsp_sent`.
-                if !(*ptr).fsp_sent {
-                    (*ptr).release_dma();
-                }
+                // Release checks ownership. Free the allocation records even if the DMA stays pinned.
+                (*ptr).release_dma();
                 ExFreePoolWithTag(ptr.cast(), NVWIN_POOL_TAG);
             }
         }
@@ -846,6 +858,10 @@ impl GspRuntimeSession {
         bar2_info: PciResourceBar,
         pci_bus: u32,
     ) -> Result<(), GspStartError> {
+        if !self.dma_owner.can_release() {
+            klog::record(b"GspDmaBusy", 1, 0, 0, 0);
+            return Err(GspStartError::DmaStillInUse);
+        }
         self.release_dma();
 
         // Pre-flight WPR2 guard (`kgspIsWpr2Up_GH100`, `621.01` `0x140955850`): if WPR2 is
@@ -1075,7 +1091,7 @@ impl GspRuntimeSession {
 
         // 10-14. Execute FSP CoT -> GSP release -> BCR done -> GSP_INIT_DONE -> STATIC_INFO -> POST_OBJGPU.
         let res = self.execute_fsp_and_gsp_handshake(bar0, &fmc, fmc_addr, fmc_args_addr);
-        if res.is_err() && self.fsp_sent {
+        if res.is_err() && !self.dma_owner.can_release() {
             // Immediately attempt clean GSP-RM unload (`UNLOADING_GUEST_DRIVER`) so a partial
             // boot never leaves WPR2 locked on the GPU.
             unsafe { self.stop_live(bar0) };
@@ -1532,7 +1548,7 @@ impl GspRuntimeSession {
         );
 
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        self.fsp_sent = true;
+        self.dma_owner = GspDmaOwner::FspHandoff;
         fsp::send(bar0, &self.wire_buf[..COT_PACKET_BYTES])?;
 
         // Poll FSP reply up to 5 seconds.
@@ -1625,9 +1641,10 @@ impl GspRuntimeSession {
             u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI)),
             u64::from(bar0.read32(NV_PGSP_FALCON_HWCFG2)),
         );
-        if (cpuctl & RISCV_CPUCTL_ACTIVE) == 0 {
+        if cpuctl == u32::MAX || (cpuctl & RISCV_CPUCTL_ACTIVE) == 0 {
             return Err(NvStatus::INVALID_DATA);
         }
+        self.dma_owner = GspDmaOwner::Gsp;
 
         // 12. Publish pre-staged `cmdq_write_ptr` (`GMCAPI_CMD_GSP_INIT`) to BAR0
         // `NV_PGSP_QUEUE_HEAD_0` (`0x110c00`) and wait up to 10s for the GMCAPI response
